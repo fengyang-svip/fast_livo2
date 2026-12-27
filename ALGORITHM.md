@@ -19,9 +19,10 @@ FAST-LIVO2 要回答两个问题：传感器现在在哪里？这次看到的表
   - [3.3 为什么传播之后还要反向遍历点云](#33-为什么传播之后还要反向遍历点云)
 - [4. 激光更新：用局部平面约束运动](#4-激光更新用局部平面约束运动)
   - [4.1 首帧如何得到可供匹配的地图](#41-首帧如何得到可供匹配的地图)
-  - [4.2 从一束激光得到一个有效残差](#42-从一束激光得到一个有效残差)
-  - [4.3 从点面残差更新 19 维状态](#43-从点面残差更新-19-维状态)
-  - [4.4 写回地图与交给视觉的数据](#44-写回地图与交给视觉的数据)
+  - [4.2 平面残差方差的由来](#42-平面残差方差的由来)
+  - [4.3 从一束激光得到一个有效残差](#43-从一束激光得到一个有效残差)
+  - [4.4 从点面残差更新 19 维状态](#44-从点面残差更新-19-维状态)
+  - [4.5 写回地图与交给视觉的数据](#45-写回地图与交给视觉的数据)
 - [5. 视觉更新：让已有三维点的图像块对齐](#5-视觉更新让已有三维点的图像块对齐)
   - [5.1 三种容易混淆的数据](#51-三种容易混淆的数据)
   - [5.2 检索、遮挡检查与参考块变换](#52-检索遮挡检查与参考块变换)
@@ -177,11 +178,200 @@ $$
 这里有两个不同的协方差：
 
 - `covariance_` 是上面的 $3\times3$ 矩阵 $S$，描述点在空间里铺开的形状，用于判定平面。
-- `plane_var_` 是法向和中心拼成的六维量 $(n,c)$ 的不确定性。`init_plane()` 对每个点计算它对法向、中心的影响 $J_j$，累加 $\Sigma_{\mathrm{plane}}=\sum_j J_j\Sigma_jJ_j^\top$。它决定这个平面在后续匹配中有多可信。
+- `plane_var_` 是法向和中心拼成的六维量 $(n,c)$ 的不确定性。`init_plane()` 对每个点计算它对法向、中心的影响 $J_j$，累加 $\Sigma_{\mathrm{plane}}=\sum_j J_j\Sigma_jJ_j^\top$。它决定这个平面在后续匹配中有多可信。第 4.2 节给出从点协方差到 $\sigma_{\mathrm{plane}}^2$ 的完整推导。
 
 首帧建图后不会立即返回，仍会执行 `StateEstimation()` 和 `UpdateVoxelMap()`。所以第一帧的匹配来自刚建立的地图，不能把它理解成与独立历史观测的配准。
 
-### 4.2 从一束激光得到一个有效残差
+### 4.2 平面残差方差的由来
+
+匹配门限和滤波权重都要用到平面自身的残差方差。源码在 `StateEstimation()`、`build_single_residual()` 和视觉侧的 `updateReferencePatch()` 中，都先计算同一投影。以 `build_single_residual()` 为例：
+
+```cpp
+J_nq.block<1, 3>(0, 0) = p_w - plane.center_;
+J_nq.block<1, 3>(0, 3) = -plane.normal_;
+double sigma_l = J_nq * plane.plane_var_ * J_nq.transpose();
+```
+
+这里的 `sigma_l` 就是下文的 $\sigma_{\mathrm{plane}}^2$。它回答的问题是：即使查询点 $q_W$ 本身没有误差，仅因为拟合出的法向 $n$ 和中心 $c$ 带有不确定性，点面残差还会抖动多少。
+
+#### 残差对平面参数的一阶变化
+
+点面残差写成
+
+$$
+r=n^\top(q_W-c)=n^\top q_W+d,\qquad d=-n^\top c.
+$$
+
+把平面参数收成六维向量 $\pi=(n,c)$。查询点先固定，只让平面参数发生小扰动 $\delta n,\delta c$：
+
+$$
+\begin{aligned}
+\delta r
+&=(q_W-c)^\top\delta n-n^\top\delta c\\
+&=J_{nc}\,\delta\pi,\\
+J_{nc}
+&=\begin{bmatrix}(q_W-c)^\top & -n^\top\end{bmatrix}.
+\end{aligned}
+$$
+
+这正是 `J_nq` 的两段。前三段是杠杆臂：法向稍微倾斜时，离中心越远，残差变化越大。后三段带负号：中心沿法向移动时，点到平面的有符号距离反向变化。
+
+若 $\pi$ 的协方差是 $\Sigma_{\mathrm{plane}}=\operatorname{Cov}(\pi)$，一阶误差传播给出
+
+$$
+\sigma_{\mathrm{plane}}^2
+=\operatorname{Var}(J_{nc}\,\delta\pi)
+=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top.
+$$
+
+因此，要得到 $\sigma_{\mathrm{plane}}^2$，先要知道 $\Sigma_{\mathrm{plane}}$，也就是 `plane_var_`。
+
+#### 地图点的世界系协方差
+
+`plane_var_` 的输入是每个地图点自己的 $3\times3$ 协方差 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。记 $\Sigma_R$、$\Sigma_p$ 为状态协方差中的姿态块和位置块，实现中的形式是
+
+$$
+\Sigma_j
+=(R R_{IL})\Sigma_{L,j}(R R_{IL})^\top
++[q_j]_\times\Sigma_R[q_j]_\times^\top
++\Sigma_p.
+$$
+
+首帧建图时，叉乘矩阵里的 $q_j$ 取雷达系坐标；后续 `handleLIO()` 写回地图时，`cross_mat_list_` 中保存的是 IMU 系坐标。点越远，或位姿越不准，$\Sigma_j$ 越大，这个点对平面的约束就越弱。
+
+#### 中心对单个点的导数
+
+中心是节点内 $N$ 个点的平均：
+
+$$
+c=\frac{1}{N}\sum_{k=1}^{N}q_k.
+$$
+
+只扰动第 $j$ 个点时，
+
+$$
+\frac{\partial c}{\partial q_j}=\frac{1}{N}I.
+$$
+
+这就是 `init_plane()` 里的 `J_Q`，后面放进 $J_j$ 的下三行。
+
+#### 散布矩阵对单个点的导数
+
+散布矩阵可写成
+
+$$
+S=\frac{1}{N}\sum_{k=1}^{N}q_k q_k^\top-cc^\top.
+$$
+
+对 $q_j$ 求微分，并代入 $\delta c=\delta q_j/N$：
+
+$$
+\begin{aligned}
+\delta S
+&=\frac{1}{N}\bigl(\delta q_j\,q_j^\top+q_j\,\delta q_j^\top\bigr)
+-\delta c\,c^\top-c\,\delta c^\top\\
+&=\frac{1}{N}\Bigl[
+\delta q_j(q_j-c)^\top+(q_j-c)\delta q_j^\top
+\Bigr].
+\end{aligned}
+$$
+
+记 $v_j=q_j-c$，则
+
+$$
+\delta S=\frac{1}{N}\bigl(\delta q_j\,v_j^\top+v_j\,\delta q_j^\top\bigr).
+$$
+
+点沿平面切向移动时，$S$ 的主方向会转；点沿法向移动时，厚度和法向都会变。后面的特征向量扰动正是把这种变化传到 $n$ 上。
+
+#### 法向作为最小特征向量的一阶扰动
+
+$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。法向是最小特征值对应的向量：$n=u_{\min}$，$\lambda_{\min}=\lambda_1$。对称矩阵的一阶特征向量扰动为
+
+$$
+\delta n
+=\sum_{m\neq\min}
+u_m\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}.
+$$
+
+$\delta n$ 落在另外两个特征方向上，因此一阶上仍与 $n$ 正交，符合单位法向的约束。把前面的 $\delta S$ 代入：
+
+$$
+u_m^\top(\delta S)\,n
+=\frac{1}{N}\Bigl[
+(u_m^\top\delta q_j)(v_j^\top n)
++(u_m^\top v_j)(n^\top\delta q_j)
+\Bigr].
+$$
+
+于是
+
+$$
+\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}
+=\frac{v_j^\top(u_m n^\top+n u_m^\top)\delta q_j}{N(\lambda_{\min}-\lambda_m)}.
+$$
+
+源码中的 `F_m` 就是这个 $1\times3$ 行向量：
+
+$$
+F_m
+=\frac{v_j^\top}{N(\lambda_{\min}-\lambda_m)}
+(u_m n^\top+n u_m^\top),
+\qquad m\neq\min,
+$$
+
+而最小特征值那一行取 $F_{\min}=0$。把各行叠成 $3\times3$ 矩阵 $F$，再用特征向量矩阵 $U=[u_0\ u_1\ u_2]$ 变回世界坐标：
+
+$$
+\frac{\partial n}{\partial q_j}=UF.
+$$
+
+这对应 `J.block<3, 3>(0, 0) = evecs.real() * F`。`EigenSolver` 给出的列顺序按求解结果排列，代码用 `evalsMin` 记录最小特征值所在的列，再取该列作为法向。
+
+分母 $\lambda_{\min}-\lambda_m$ 说明：平面越“扁”，$\lambda_1$ 越小于 $\lambda_2,\lambda_3$，法向越稳定；若 $\lambda_1$ 接近 $\lambda_2$，同样的点扰动会让法向转得更多，$\partial n/\partial q_j$ 变大。
+
+#### 累加得到 plane_var_
+
+把法向和中心的导数拼成 $6\times3$ 雅可比：
+
+$$
+J_j
+=\begin{bmatrix}
+\partial n/\partial q_j\\
+\partial c/\partial q_j
+\end{bmatrix}
+=\begin{bmatrix}
+UF\\
+I/N
+\end{bmatrix}.
+$$
+
+`init_plane()` 先把 `plane_var_` 清零，再按点独立的假设做一阶协方差传播：
+
+$$
+\Sigma_{\mathrm{plane}}
+=\sum_{j=1}^{N}J_j\Sigma_j J_j^\top.
+$$
+
+对应代码是 `plane->plane_var_ += J * points[i].var * J.transpose()`。每次重新拟合都会整表重算，输入始终是该节点当前保存的全部 `temp_points_`。这个求和按点独立累加，共享的位姿误差也按同样方式进入各项，因此它是实现中的一阶近似。
+
+#### 再投影回残差
+
+有了 $\Sigma_{\mathrm{plane}}$，查询点 $q_W$ 固定时，平面参数误差引起的残差方差就是开头的投影：
+
+$$
+\sigma_{\mathrm{plane}}^2
+=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top
+=\begin{bmatrix}(q_W-c)^\top & -n^\top\end{bmatrix}
+\Sigma_{\mathrm{plane}}
+\begin{bmatrix}q_W-c\\ -n\end{bmatrix}.
+$$
+
+展开后可以看到三项来源：法向协方差、中心协方差，以及法向与中心的交叉协方差。查询点离中心越远，$(q_W-c)^\top$ 越大，法向误差被放大得越多。
+
+`build_single_residual()` 在得到 $\sigma_{\mathrm{plane}}^2$ 之后，还会加上当前点自己的法向方差，得到完整的 $\sigma_r^2$，再用于 `sigma_num` 门限。`StateEstimation()` 计算权重时，`sigma_l` 只保留平面项，点的测量噪声另用 $n^\top\Sigma_m n$ 加入。视觉更新参考块时，`updateReferencePatch()` 使用同一套 $J_{nc}$ 和 `plane_var_`，门限固定为 $3\sqrt{\sigma_l}$。
+
+### 4.3 从一束激光得到一个有效残差
 
 `calcBodyCov()` 将量程误差和角度误差分开建模。设点到雷达的距离为 $\rho$，单位方向为 $s$，$B$ 的两列是垂直于 $s$ 的正交单位向量，$A=\rho[s]_\times B$。雷达系测量协方差为
 
@@ -203,15 +393,17 @@ $$
 一个匹配要通过两道检查：
 
 1. **平面范围。** 切向距离 $\sqrt{\|q_W-c\|^2-r_L^2}$ 不得超过 `3 * radius_`。即使某点离无限延伸的平面很近，离实际观测区域太远也不接受。
-2. **法向距离。** 令 $\Sigma_W$ 为 `pv.var`，计算下式中的残差方差，要求 $|r_L|$ 小于 `sigma_num` 倍标准差。
+2. **法向距离。** 令 $\Sigma_W$ 为 `pv.var`，并记第 4.2 节得到的平面项为 $\sigma_{\mathrm{plane}}^2=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top$。完整残差方差为
 
 $$
-\sigma_r^2=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top+n^\top\Sigma_W n.
+\sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n.
 $$
+
+要求 $|r_L|$ 小于 `sigma_num` 倍标准差。
 
 多个平面通过检查时，比较 $\exp(-r_L^2/(2\sigma_r^2))/\sigma_r$，保留得分最高的一个。通过筛选的点面对应关系进入 `ptpl_list_`，同时在点记录中保存法向，供后续视觉补点使用。
 
-### 4.3 从点面残差更新 19 维状态
+### 4.4 从点面残差更新 19 维状态
 
 由第 2 节的右乘扰动，$q_W=Rq_I+p$ 对小旋转的变化为 $-R[q_I]_\times\delta\theta$。因此一个点面约束在 `Hsub` 中只需六列：
 
@@ -221,10 +413,10 @@ $$
 
 例如，水平地面的法向沿竖直方向，平移雅可比 $n^\top$ 对水平位移为零。一片这样的地面即使点很多，也不能仅靠点面距离确定沿地面的平移。不同方向的平面和有纹理的图像可提供额外约束。
 
-**筛选用的方差与求解用的权重不同。** 计算 `R_inv` 时，用固定先验位姿 $R^-,p^-$ 重新计算平面雅可比 $J_{nc}^-$，点噪声只保留旋转到世界系的测量部分 $\Sigma_m=(R^-R_{IL})\Sigma_L(R^-R_{IL})^\top$。权重为
+**筛选用的方差与求解用的权重不同。** 计算 `R_inv` 时，用固定先验位姿 $R^-,p^-$ 重新计算平面雅可比 $J_{nc}^-$，此时 `sigma_l` 仍是 $\sigma_{\mathrm{plane}}^2=J_{nc}^-\Sigma_{\mathrm{plane}}(J_{nc}^-)^\top$。点噪声只保留旋转到世界系的测量部分 $\Sigma_m=(R^-R_{IL})\Sigma_L(R^-R_{IL})^\top$。权重为
 
 $$
-w_i=\frac{1}{0.001+J_{nc}^-\Sigma_{\mathrm{plane}}(J_{nc}^-)^\top+n^\top\Sigma_m n}.
+w_i=\frac{1}{0.001+\sigma_{\mathrm{plane}}^2+n^\top\Sigma_m n}.
 $$
 
 位姿先验的不确定性通过滤波器的 $P$ 参与求解。为便于同时理解视觉更新，可以把六列雅可比补零到 19 列，记叠加后的矩阵为 $H$，残差向量为 $r$，权重矩阵为 $W=\operatorname{diag}(w_i)$。设先验为 $x^-$，第 $j$ 次迭代的状态为 $x_j$，则代码中的 `K_1`、`G`、`vec` 和 `solution` 可概括为：
@@ -242,7 +434,7 @@ $$
 
 当旋转增量小于约 0.01° 且平移增量小于 0.015 cm 时，本轮记为收敛。`rematch_num` 累计到 2 或达到最大迭代次数时停止；倒数第二轮若计数仍为零，也会推进一次计数。停止时才用 $P^+=(I-G)P$ 更新协方差，而不是每次重新匹配都把同一批点当成新观测。
 
-### 4.4 写回地图与交给视觉的数据
+### 4.5 写回地图与交给视觉的数据
 
 `handleLIO()` 将激光后验写回 `_state`，用新位姿重算**所有降采样点**的世界坐标和协方差，再调用 `UpdateVoxelMap()`。用于改正位姿的 `ptpl_list_` 只是匹配成功的子集；地图增量和交给视觉的 `_pv_list` 来自更大的 `pv_list_`。这样尚未与旧平面匹配的新区域也能逐渐建图。
 
