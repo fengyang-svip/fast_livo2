@@ -228,7 +228,122 @@ $$
 
 #### 地图点的世界系协方差
 
-`plane_var_` 的输入是每个地图点自己的 $3\times3$ 协方差 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。记 $\Sigma_R$、$\Sigma_p$ 为状态协方差中的姿态块和位置块，实现中的形式是
+`plane_var_` 的输入是每个地图点自己的 $3\times3$ 协方差 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。$\Sigma_{L,j}$ 的测距和波束模型见第 4.3 节。下面从世界坐标出发，推导实现里实际累加的三项。
+
+##### 世界坐标与误差来源
+
+第 $j$ 个点从雷达系到世界系经过
+
+$$
+q_{I,j}=R_{IL}q_{L,j}+t_{IL},\qquad
+q_{W,j}=R q_{I,j}+p.
+$$
+
+$R=R_{WI}$、$p=t_{WI}$ 是当前 IMU 位姿，$R_{IL}$、$t_{IL}$ 是固定外参。世界点因此同时依赖三组量：雷达测量 $q_{L,j}$、姿态 $R$ 和位置 $p$。外参在这里当作已知常量。
+
+记这三组量的一阶误差为 $\delta q_{L,j}$、$\delta\theta$、$\delta p$。测量协方差 $\Sigma_{L,j}=\operatorname{Cov}(\delta q_{L,j})$ 由 `calcBodyCov()` 给出。姿态和位置协方差取状态协方差的对角块：
+
+$$
+\Sigma_R=P_{0:2,\,0:2},\qquad
+\Sigma_p=P_{3:5,\,3:5}.
+$$
+
+代码没有使用 $P$ 中姿态与位置的交叉块，也把测量误差、姿态误差和位置误差按相互独立处理。于是世界点协方差等于三项各自传播后再相加。
+
+##### 测量误差转到世界系
+
+外参和位姿固定时，雷达系的小扰动只经过两次旋转：
+
+$$
+\delta q_{W,j}=R R_{IL}\,\delta q_{L,j}.
+$$
+
+协方差按相似变换传播：
+
+$$
+\operatorname{Cov}(R R_{IL}\,\delta q_{L,j})
+=(R R_{IL})\Sigma_{L,j}(R R_{IL})^\top.
+$$
+
+这就是公式的第一项。`BuildVoxelMap()` 和 `handleLIO()` 都写成
+
+```cpp
+var = (state.rot_end * extR) * var * (state.rot_end * extR).transpose() + ...
+```
+
+测量噪声的主轴跟着传感器姿态一起转到世界系。沿视线的距离误差仍大致沿当前视线方向，横向误差仍垂直于视线。
+
+##### 位置误差
+
+$q_{W,j}=R q_{I,j}+p$ 对位置的导数是单位阵：
+
+$$
+\frac{\partial q_{W,j}}{\partial p}=I.
+$$
+
+因此位置扰动原样加到世界点上，$\delta q_{W,j}=\delta p$，对应协方差就是 $\Sigma_p$。这一项与点的远近无关，代码直接加上 `state.cov.block<3, 3>(3, 3)`。
+
+##### 姿态误差
+
+状态用右乘更新姿态：$R\leftarrow R\operatorname{Exp}(\delta\theta)$。小角度下
+
+$$
+R\operatorname{Exp}(\delta\theta)\,q_{I,j}
+\approx R\bigl(I+[\delta\theta]_\times\bigr)q_{I,j}
+=R q_{I,j}+R(\delta\theta\times q_{I,j}).
+$$
+
+又因为 $\delta\theta\times q_{I,j}=-q_{I,j}\times\delta\theta=-[q_{I,j}]_\times\delta\theta$，所以完整的世界系一阶变化是
+
+$$
+\delta q_{W,j}=-R[q_{I,j}]_\times\delta\theta.
+$$
+
+若按这个雅可比传播，姿态项应为
+
+$$
+R[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top R^\top.
+$$
+
+它的含义是：姿态抖动先在 IMU 系里把点绕原点拨动，再由 $R$ 把这段位移转到世界系。点离 IMU 原点越远，$[q_{I,j}]_\times\delta\theta$ 越大。
+
+实现里的姿态项没有再乘 $R$。`handleLIO()` 在写回地图时使用
+
+```cpp
+(-point_crossmat) * state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose()
+```
+
+其中 `point_crossmat` 来自 `cross_mat_list_`，而 `StateEstimation()` 在构造该列表时已经把点变到 IMU 系：
+
+```cpp
+point_this = extR_ * point_this + extT_;
+point_crossmat << SKEW_SYM_MATRX(point_this);
+```
+
+因此后续建图用的是 $q_j=q_{I,j}$。两个负号相乘后，代码实际累加的是
+
+$$
+[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top.
+$$
+
+这相当于把 IMU 系里的位移 $-q_{I,j}\times\delta\theta$ 直接当作世界系位移，省去了左边的 $R$。当世界系与 IMU 系接近，或只关心这项的数量级时，结果仍随距离和 $\Sigma_R$ 增大；按右乘扰动的完整传播，还应再做一次 $R(\cdot)R^\top$。
+
+首帧 `BuildVoxelMap()` 更早，叉乘矩阵直接由雷达系坐标构成：
+
+```cpp
+V3D point_this(feats_down_body_->points[i].x, ...);
+...
+point_crossmat << SKEW_SYM_MATRX(point_this);
+var = (state_.rot_end * extR_) * var * (state_.rot_end * extR_).transpose() +
+      (-point_crossmat) * state_.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose()
+      + state_.cov.block<3, 3>(3, 3);
+```
+
+所以首帧姿态项里的 $q_j$ 是 $q_{L,j}$。Avia 配置中 $R_{IL}=I$、$t_{IL}$ 接近零，$q_{L,j}$ 与 $q_{I,j}$ 接近；外参旋转不为单位阵时，这两处使用的杠杆臂会不同。
+
+##### 三项相加得到实现公式
+
+把测量项、实现中的姿态项和位置项按独立误差相加，就得到文档里的
 
 $$
 \Sigma_j
@@ -237,7 +352,13 @@ $$
 +\Sigma_p.
 $$
 
-首帧建图时，叉乘矩阵里的 $q_j$ 取雷达系坐标；后续 `handleLIO()` 写回地图时，`cross_mat_list_` 中保存的是 IMU 系坐标。点越远，或位姿越不准，$\Sigma_j$ 越大，这个点对平面的约束就越弱。
+其中 $q_j$ 在首帧取雷达系坐标，在后续 `handleLIO()` 写回时取 IMU 系坐标。点越远，或位姿越不准，$\Sigma_j$ 越大。随后 `init_plane()` 用每个点的这个协方差计算
+
+$$
+\Sigma_{\mathrm{plane}}=\sum_j J_j\Sigma_j J_j^\top,
+$$
+
+所以地图点自身越不确定，拟合出的平面也越不可信。
 
 #### 中心对单个点的导数
 
