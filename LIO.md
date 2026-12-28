@@ -960,16 +960,53 @@ $$
 
 ##### 测量误差转到世界系
 
-外参和位姿固定时，雷达系的小扰动只经过两次旋转：
+这一项只看测量误差，外参 $R_{IL}$、$t_{IL}$ 和位姿 $R$、$p$ 都固定。把上一小节的两步变换合在一起：
+
+$$
+\begin{aligned}
+q_{W,j}
+&=R(R_{IL}q_{L,j}+t_{IL})+p\\
+&=R R_{IL}\,q_{L,j}+R t_{IL}+p.
+\end{aligned}
+$$
+
+此时 $q_{W,j}$ 对 $q_{L,j}$ 是仿射的。只有雷达系坐标发生扰动 $q_{L,j}\mapsto q_{L,j}+\delta q_{L,j}$ 时，
+
+$$
+\begin{aligned}
+q_{W,j}+\delta q_{W,j}
+&=R R_{IL}(q_{L,j}+\delta q_{L,j})+R t_{IL}+p\\
+&=R R_{IL}\,q_{L,j}+R R_{IL}\,\delta q_{L,j}+R t_{IL}+p\\
+&=q_{W,j}+R R_{IL}\,\delta q_{L,j}.
+\end{aligned}
+$$
+
+两边减去原来的 $q_{W,j}$，平移项 $t_{IL}$ 和 $p$ 消掉，得到
 
 $$
 \delta q_{W,j}=R R_{IL}\,\delta q_{L,j}.
 $$
 
+测量误差因此只经过两次旋转：先由 $R_{IL}$ 从雷达系转到 IMU 系，再由 $R$ 从 IMU 系转到世界系。按链式法则也可以写成中间步骤
+
+$$
+\delta q_{I,j}=R_{IL}\,\delta q_{L,j},\qquad
+\delta q_{W,j}=R\,\delta q_{I,j}=R R_{IL}\,\delta q_{L,j}.
+$$
+
+对 $q_{L,j}$ 求偏导，结果同样是
+
+$$
+\frac{\partial q_{W,j}}{\partial q_{L,j}}=R R_{IL}.
+$$
+
+位姿固定时这个映射是仿射的，所以上式对有限扰动也成立。旋转只改变误差向量的方向，雷达系里沿视线的距离误差、垂直于视线的角度误差，转到世界系后主轴会跟着传感器姿态一起转。
+
 协方差按相似变换传播：
 
 $$
-\operatorname{Cov}(R R_{IL}\,\delta q_{L,j})
+\operatorname{Cov}(\delta q_{W,j})
+=\operatorname{Cov}(R R_{IL}\,\delta q_{L,j})
 =(R R_{IL})\Sigma_{L,j}(R R_{IL})^\top.
 $$
 
