@@ -1,0 +1,991 @@
+# FAST-LIVO2 LIO 逻辑与公式推导
+
+本文专门描述本仓库中激光惯性里程计（LIO）的实现。主线是 `ONLY_LIO`：整包激光加 IMU，在扫描末时刻做一次预测、匹配和地图更新。`LIVO` 模式下同一套激光更新仍会执行，只是目标时刻改成图像时刻。关掉 IMU 后的 `ONLY_LO` 见第 9 节。全系统总览见 [ALGORITHM.md](ALGORITHM.md)。
+
+文中公式以 [IMU_Processing.cpp](FAST-LIVO2-main/src/IMU_Processing.cpp)、[voxel_map.cpp](FAST-LIVO2-main/src/voxel_map.cpp) 和 [LIVMapper.cpp](FAST-LIVO2-main/src/LIVMapper.cpp) 为准。实现与常见教科书写法不一致的地方会单独标明。示例参数取自 [config/avia.yaml](FAST-LIVO2-main/config/avia.yaml)。
+
+## 目录
+
+- [1. 入口与运行模式](#1-入口与运行模式)
+  - [1.1 主循环](#11-主循环)
+  - [1.2 ONLY_LIO 如何组成一包测量](#12-only_lio-如何组成一包测量)
+  - [1.3 LIVO 中的 LIO 阶段](#13-livo-中的-lio-阶段)
+  - [1.4 时间戳与点内时间](#14-时间戳与点内时间)
+- [2. 坐标系与 19 维状态](#2-坐标系与-19-维状态)
+- [3. 数据流](#3-数据流)
+- [4. IMU 初始化、传播与去畸变](#4-imu-初始化传播与去畸变)
+  - [4.1 初始化](#41-初始化)
+  - [4.2 名义状态积分](#42-名义状态积分)
+  - [4.3 误差状态雅可比 F_x](#43-误差状态雅可比-f_x)
+  - [4.4 过程噪声](#44-过程噪声)
+  - [4.5 反向去畸变](#45-反向去畸变)
+- [5. 激光测量、体素地图与点面残差](#5-激光测量体素地图与点面残差)
+  - [5.1 降采样与坐标变换](#51-降采样与坐标变换)
+  - [5.2 雷达系测量协方差](#52-雷达系测量协方差)
+  - [5.3 首帧建图与平面拟合](#53-首帧建图与平面拟合)
+  - [5.4 平面参数不确定性](#54-平面参数不确定性)
+  - [5.5 点面匹配](#55-点面匹配)
+  - [5.6 点面残差对位姿的雅可比](#56-点面残差对位姿的雅可比)
+- [6. 迭代误差状态卡尔曼更新](#6-迭代误差状态卡尔曼更新)
+- [7. 地图写回与发布](#7-地图写回与发布)
+- [8. 参数对照](#8-参数对照)
+- [9. ONLY_LO](#9-only_lo)
+
+## 1. 入口与运行模式
+
+### 1.1 主循环
+
+[main.cpp](FAST-LIVO2-main/src/main.cpp) 创建 `LIVMapper` 并进入 [LIVMapper::run](FAST-LIVO2-main/src/LIVMapper.cpp)。ROS 回调只做预处理和入队。主循环每次 `spinOnce()` 后调用 `sync_packages()`；成功时依次执行：
+
+1. `handleFirstFrame()`：只在第一次记录 `_first_lidar_time`，不建图。
+2. `processImu()`：调用 `ImuProcess::Process2()`，把 `_state` 预测到本段目标时刻，并在 `LIO` 阶段输出去畸变点云 `feats_undistort`。随后把预测结果复制到 `state_propagat` 和 `voxelmap_manager->state_`。
+3. `stateEstimationAndMapping()`：`LIO` 或 `LO` 进入 `handleLIO()`。
+
+`initializeComponents()` 按开关选择运行模式：
+
+```cpp
+slam_mode_ = (img_en && lidar_en) ? LIVO : imu_en ? ONLY_LIO : ONLY_LO;
+```
+
+因此关掉图像、保留激光和 IMU 时进入 `ONLY_LIO`。`LIVO` 要求图像和激光都打开；同步逻辑还会读取 IMU 队列。
+
+### 1.2 ONLY_LIO 如何组成一包测量
+
+`sync_packages()` 的 `ONLY_LIO` 分支以**整包激光**为单位：
+
+1. 若尚未取出当前包，把队首点云赋给 `meas.lidar` 和 `pcl_proc_cur`。包头时间记为 `lidar_frame_beg_time`，末点时间
+
+$$
+t_{\mathrm{end}}=t_{\mathrm{beg}}+\frac{\texttt{curvature}_{\mathrm{last}}}{1000}
+$$
+
+记为 `lidar_frame_end_time`，同时作为本段 `lio_time`。
+2. 若最新 IMU 时间仍小于 `lidar_frame_end_time`，返回失败并继续等待。
+3. IMU 覆盖末点后，取出所有时间戳 $\le t_{\mathrm{end}}$ 的 IMU，弹出该激光包，设置 `lio_vio_flg = LIO`。
+
+这一模式不切分点云，也不进入视觉更新。一次同步对应一次完整的 IMU 预测、激光更新和地图写回。
+
+### 1.3 LIVO 中的 LIO 阶段
+
+`LIVO` 把一次图像周期拆成两次处理。当前阶段是 `WAIT` 或上次 `VIO` 时，`sync_packages()` 先返回 `LIO`：
+
+- 图像切分时刻为消息时间加 `img_time_offset` 后再加 `exposure_time_init`。
+- 取出时间落在 `(last_lio_update_time, lio_time]` 的 IMU。
+- 激光点按**严格小于**切分时刻分流：更早的点进入 `pcl_proc_cur`，偏移改成相对上次更新时刻的毫秒数；落在边界及之后的点进入 `pcl_proc_next`，偏移改成相对本次切分时刻。
+- 图像仍留在队首。激光更新完成后，下一次同步才取出同一张图像进入 `VIO`。
+
+因此 `LIVO` 里的一次激光更新可能只用半包点，也可能跨越多包。激光边界上的点留给后段；IMU 取样则包含等于目标时刻的样本。激光更新本身仍走 `handleLIO()`，与 `ONLY_LIO` 共用匹配、滤波和建图代码。差别只在输入点集和目标时刻。
+
+### 1.4 时间戳与点内时间
+
+[preprocess.cpp](FAST-LIVO2-main/src/preprocess.cpp) 把不同雷达转成统一点类型。以 `avia_handler()` 的非特征提取路径为例，它按线号、`point_filter_num` 和盲区筛点，并处理异常时间跳变。字段 `curvature` 存的是**点相对包头的时间偏移，单位毫秒**。Livox 的 `offset_time` 从纳秒除以 $10^6$ 得到毫秒，之后再除以 1000 与秒制时间戳相加。若相邻点时间跳变超过 1 ms，则改用前一点时间加约 $1/24000$ s。
+
+回调对时间的处理并不对称：
+
+- `standard_pcl_cbk()` 给包头加 `lidar_time_offset`；`livox_pcl_cbk()` 直接使用消息时间。最新点时间按最后一包包头加末点偏移估算。
+- `imu_cbk()` 减去 `imu_time_offset`。若 IMU 与激光时间差超过 0.5 s 且未开 `ros_driver_bug_fix`，只报警。开启该开关时按与激光时间的差做整秒校正。
+- 第一帧激光到达前，IMU 回调直接丢弃样本。
+
+## 2. 坐标系与 19 维状态
+
+用 $W,I,L$ 分别表示世界、IMU 和激光雷达坐标系。记 $T_{AB}$ 为把 **B 系坐标变为 A 系坐标** 的刚体变换，即 $p_A=R_{AB}p_B+t_{AB}$。状态中的 $R=R_{WI}$、$p=t_{WI}$ 是 IMU 在世界中的位姿。
+
+激光点从雷达系到世界系：
+
+$$
+q_I=R_{IL}q_L+t_{IL},\qquad q_W=R q_I+p.
+$$
+
+$R_{IL},t_{IL}$ 对应配置中的 `extrinsic_R`、`extrinsic_T`，代码里是 `extR`、`extT`。Avia 示例中 $R_{IL}=I$，$t_{IL}$ 约为 $(0.042,0.023,-0.028)$ m。
+
+[StatesGroup](FAST-LIVO2-main/include/common_lib.h) 用旋转矩阵存姿态，误差状态按零基索引排列：
+
+$$
+\delta x=(\delta\theta,\ \delta p,\ \delta\tau,\ \delta v,\ \delta b_g,\ \delta b_a,\ \delta g).
+$$
+
+- `0–2`：姿态的局部旋转扰动；`3–5`：世界系位置。
+- `6`：逆曝光 $\tau$，LIO 预测里通常保持不变，只在开启曝光估计时注入过程噪声。
+- `7–9`：世界系速度；`10–12`、`13–15`：陀螺仪与加速度计零偏。
+- `16–18`：世界系重力。`cov` 是 $19\times19$ 协方差 $P$。
+
+`operator+=` 以 $R\leftarrow R\operatorname{Exp}(\delta\theta)$ **右乘**更新旋转，其余分量直接相加。`operator-` 用 $\operatorname{Log}(R_b^\top R_a)$ 表示姿态差。下文用 $\boxplus$、$\boxminus$ 表示这两种运算。外参和地图点不在这 19 维内。
+
+三份状态的分工是：
+
+- `_state`：主状态。激光更新结束后写回这里，下一轮 IMU 预测从这里出发。
+- `state_propagat`：本轮固定先验。`processImu()` 在预测后复制 `_state`。`StateEstimation()` 迭代时始终相对这个先验计算 $x^-\boxminus x_j$。
+- `voxelmap_manager->state_`：激光模块内部状态。迭代在这份副本上进行，结束后由 `handleLIO()` 赋回 `_state`。
+
+## 3. 数据流
+
+`ONLY_LIO` 一次成功同步后的数据流如下。
+
+```mermaid
+flowchart TD
+  lidarCbk[livox_pcl_cbk或standard_pcl_cbk] --> lidBuf[lid_raw_data_buffer]
+  imuCbk[imu_cbk] --> imuBuf[imu_buffer]
+  lidBuf --> sync[sync_packages]
+  imuBuf --> sync
+  sync --> meas[LidarMeasureGroup]
+  meas --> processImu[processImu]
+  processImu --> undist[feats_undistort]
+  processImu --> prior[state_propagat]
+  undist --> handleLIO[handleLIO]
+  prior --> handleLIO
+  handleLIO --> down[feats_down_body]
+  down --> world[feats_down_world]
+  world --> firstMap{lidar_map_inited?}
+  firstMap -->|否| buildMap[BuildVoxelMap]
+  firstMap -->|是| iekf[StateEstimation]
+  buildMap --> iekf
+  iekf --> post[激光后验写回_state]
+  post --> updateMap[UpdateVoxelMap]
+  updateMap --> pub[发布里程计与点云]
+```
+
+各阶段的输入输出如下。
+
+| 阶段 | 函数 | 主要输入 | 主要输出 |
+| --- | --- | --- | --- |
+| 接收 | `livox_pcl_cbk()` / `imu_cbk()` | ROS 消息 | `lid_raw_data_buffer`、`imu_buffer` |
+| 同步 | `sync_packages()` | 两个队列 | `pcl_proc_cur`、本段 IMU、`lio_time` |
+| 预测 | `Process2()` / `UndistortPcl()` | 上次后验、IMU、点云 | 预测 `_state`、`feats_undistort`、`IMUpose` 轨迹 |
+| 先验固定 | `processImu()` | 预测后的 `_state` | `state_propagat`、`voxelmap_manager->state_` |
+| 降采样 | `handleLIO()` | `feats_undistort` | `feats_down_body`、`feats_down_world` |
+| 首帧建图 | `BuildVoxelMap()` | 预测位姿下的世界点 | 根体素哈希表中的八叉树平面 |
+| 匹配与滤波 | `StateEstimation()` | 先验、降采样点、地图 | `ptpl_list_`、更新后的 `state_` |
+| 写回地图 | `handleLIO()` 后半段 | 激光后验、全部降采样点 | 更新后的 `pv_list_` 与体素地图 |
+| 发布 | `publish_odometry()` 等 | `_state`、世界点云 | `/aft_mapped_to_init`、`/path`、`/cloud_registered` |
+
+几个容易混淆的中间量：
+
+- `feats_undistort`：补偿到本段末时刻雷达系的点，尚未降采样。
+- `feats_down_body`：体素降采样后仍在末时刻雷达系。匹配和建图都用这批点。
+- `pv_list_`：每个降采样点的雷达系、IMU 系、世界系坐标及协方差。
+- `ptpl_list_`：通过平面匹配的子集，只用于构造残差。
+- `voxel_map_`：`unordered_map<VOXEL_LOCATION, VoxelOctoTree *>`。根层是哈希体素，每个根体素内部是八叉树。
+
+`LIVO` 的 LIO 阶段走同一张图，只是 `sync_packages()` 填入的是切分后的 `pcl_proc_cur`，目标时刻是图像时刻。视觉更新发生在激光写回之后，不在本文展开。
+
+## 4. IMU 初始化、传播与去畸变
+
+入口是 `ImuProcess::Process2()`。有 IMU 且尚未完成初始化时走 `IMU_init()`；之后走 `UndistortPcl()`。没有去畸变点时，`handleLIO()` 直接返回，不会用空云初始化地图。
+
+### 4.1 初始化
+
+`IMU_init()` 对进入系统的 IMU 样本做在线均值。第 $N$ 个样本到来时：
+
+$$
+\bar a_N=\bar a_{N-1}+\frac{a_N-\bar a_{N-1}}{N},\qquad
+\bar\omega_N=\bar\omega_{N-1}+\frac{\omega_N-\bar\omega_{N-1}}{N}.
+$$
+
+若启动时近似静止，加速度计测得的比力主要与重力反向，因此设置
+
+$$
+g=-g_0\frac{\bar a}{\|\bar a\|},\qquad g_0=9.81\ \mathrm{m/s^2}.
+$$
+
+初始旋转设为单位阵。尽管计算了 `mean_gyr`，当前赋给 `bias_g` 的是零向量。`imu_int_frame` 传给 `MAX_INI_COUNT`，计数器按 **IMU 样本**递增。超过阈值的这次调用仍从初始化分支返回，后续才进入正常传播。
+
+若开启 `gravity_align_en`，`gravityAlignment()` 在初始化完成后一次性左乘旋转 $R_{GI_0}$，使重力指向世界系负 Z 轴，并同样旋转位置、姿态和速度。这只确定竖直方向，不提供绝对航向。Avia 示例默认关闭该开关。
+
+### 4.2 名义状态积分
+
+`UndistortPcl()` 把上一段末样本 `last_imu` 接到队首，用相邻样本的均值作为该区间的常值输入。令 $\omega_m,a_m$ 为平均读数，$\bar a_0$ 为初始化均值，则
+
+$$
+\omega=\omega_m-b_g,\qquad
+f=a_m\frac{g_0}{\|\bar a_0\|}-b_a.
+$$
+
+Livox IMU 的加速度常以 $g$ 为单位，乘 $g_0/\|\bar a_0\|$ 后变到 $\mathrm{m/s^2}$。对时间步 $\Delta t$，代码**先更新旋转，再用更新后的姿态**把比力转到世界系：
+
+$$
+\begin{aligned}
+R_{k+1}&=R_k\operatorname{Exp}(\omega\Delta t),\\
+a_W&=R_{k+1}f+g,\\
+p_{k+1}&=p_k+v_k\Delta t+\tfrac12 a_W\Delta t^2,\\
+v_{k+1}&=v_k+a_W\Delta t.
+\end{aligned}
+$$
+
+每个积分节点写入 `IMUpose`，供随后反向去畸变使用。`offset_time` 相对本段传播起点 `prop_beg_time`。
+
+积分步长按样本与目标时刻的关系截断：
+
+- 若区间起点早于上次传播终点，只积分 `last_prop_end_time` 到当前尾样本的剩余部分。
+- 中间区间用相邻样本的完整间隔。
+- 最后一段积分到 `prop_end_time`。`LIO` 阶段该时刻是 `lio_time`。
+
+传播结束后写回 `rot_end`、`pos_end`、`vel_end`，并把 `last_imu`、`last_prop_end_time` 推进到本段终点。`inv_expo_time` 在 IMU 传播中保持为进入本段时的值。
+
+### 4.3 误差状态雅可比 F_x
+
+协方差按
+
+$$
+P_{k+1}=F_x P_k F_x^\top+Q_k
+$$
+
+传播。$F_x$ 是离散误差状态转移矩阵。下面按右乘扰动 $R=R_{\mathrm{nom}}\operatorname{Exp}(\delta\theta)$ 推导源码中实际填写的块。未写出的块保持单位阵或零。
+
+#### 姿态对姿态和陀螺零偏
+
+名义更新为 $R_{k+1}=R_k\operatorname{Exp}(\omega\Delta t)$。若当前姿态误差为 $\delta\theta_k$，零偏误差为 $\delta b_g$，则真实角速度是 $\omega-\delta b_g$。利用
+
+$$
+\operatorname{Exp}(\omega\Delta t)\,\operatorname{Exp}(\delta\phi)
+=\operatorname{Exp}\bigl(\operatorname{Exp}(\omega\Delta t)\,\delta\phi\bigr)\operatorname{Exp}(\omega\Delta t)
+$$
+
+的一阶形式，并把右端误差重新放到更新后的名义姿态上，得到
+
+$$
+\delta\theta_{k+1}
+\approx\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k-\delta b_g\Delta t.
+$$
+
+因此
+
+$$
+F_{\theta\theta}=\operatorname{Exp}(-\omega\Delta t),\qquad
+F_{\theta b_g}=-I\Delta t.
+$$
+
+源码对应：
+
+```cpp
+F_x.block<3, 3>(0, 0) = Exp(angvel_avr, -dt);
+if (ba_bg_est_en) F_x.block<3, 3>(0, 10) = -Eye3d * dt;
+```
+
+关闭 `ba_bg_est_en` 时，姿态不再耦合零偏。
+
+#### 位置对速度
+
+名义位置满足 $p_{k+1}=p_k+v_k\Delta t+\cdots$，所以一阶上
+
+$$
+\delta p_{k+1}=\delta p_k+\delta v_k\Delta t,\qquad
+F_{pv}=I\Delta t.
+$$
+
+源码为 `F_x.block<3, 3>(3, 7) = Eye3d * dt`。位置对姿态、零偏的更高阶项没有写入 $F_x$。
+
+#### 速度对姿态、加速度零偏和重力
+
+世界系加速度 $a_W=R_{k+1}f+g$。右乘扰动下
+
+$$
+R\operatorname{Exp}(\delta\theta)f
+\approx Rf+R(\delta\theta\times f)
+=Rf-R[f]_\times\delta\theta,
+$$
+
+其中 $[f]_\times y=f\times y$。又 $f=f_m-b_a$，故 $\delta f=-\delta b_a$。速度更新 $v_{k+1}=v_k+a_W\Delta t$，于是
+
+$$
+\delta v_{k+1}
+=\delta v_k
+-R[f]_\times\delta\theta\,\Delta t
+-R\,\delta b_a\,\Delta t
++\delta g\,\Delta t.
+$$
+
+源码使用的是**更新前**的 `R_imu`，即 $R_k$：
+
+```cpp
+F_x.block<3, 3>(7, 0) = -R_imu * acc_avr_skew * dt;
+if (ba_bg_est_en) F_x.block<3, 3>(7, 13) = -R_imu * dt;
+if (gravity_est_en) F_x.block<3, 3>(7, 16) = Eye3d * dt;
+```
+
+对应
+
+$$
+F_{v\theta}=-R_k[f]_\times\Delta t,\qquad
+F_{vb_a}=-R_k\Delta t,\qquad
+F_{vg}=I\Delta t.
+$$
+
+名义积分用的是 $R_{k+1}$，雅可比用的是 $R_k$，这是实现里的离散近似。关闭对应估计开关时，$F_{vb_a}$ 或 $F_{vg}$ 保持为零，零偏或重力不再被 IMU 模型推动。
+
+零偏和重力自身按随机游走处理，$F_x$ 对角线上保持 1。逆曝光 $\tau$ 也不随 IMU 改变，$F_{\tau\tau}=1$。
+
+这一步建立了状态分量之间的相关性。原本的速度误差会变成位置误差；激光随后即使只直接约束位姿，也能通过交叉协方差修正速度、零偏和重力。
+
+### 4.4 过程噪声
+
+源码把离散过程噪声直接加到协方差上，各项按 $\Delta t^2$ 缩放：
+
+```cpp
+if (exposure_estimate_en) cov_w(6, 6) = cov_inv_expo * dt * dt;
+cov_w.block<3, 3>(0, 0).diagonal() = cov_gyr * dt * dt;
+cov_w.block<3, 3>(7, 7) = R_imu * cov_acc.asDiagonal() * R_imu.transpose() * dt * dt;
+cov_w.block<3, 3>(10, 10).diagonal() = cov_bias_gyr * dt * dt;
+cov_w.block<3, 3>(13, 13).diagonal() = cov_bias_acc * dt * dt;
+```
+
+记对角矩阵 $\Sigma_g=\operatorname{diag}(\texttt{cov\_gyr})$、$\Sigma_a=\operatorname{diag}(\texttt{cov\_acc})$，则实现中的非零块是
+
+$$
+\begin{aligned}
+Q_{\theta\theta}&=\Sigma_g\Delta t^2,\\
+Q_{vv}&=R_k\Sigma_a R_k^\top\Delta t^2,\\
+Q_{b_gb_g}&=\Sigma_{b_g}\Delta t^2,\\
+Q_{b_ab_a}&=\Sigma_{b_a}\Delta t^2,\\
+Q_{\tau\tau}&=\sigma_\tau^2\Delta t^2.
+\end{aligned}
+$$
+
+陀螺噪声直接加在姿态误差上，没有再乘 $R$。加速度噪声先在 IMU 系给出，再转到世界系后加到速度上。位置块不直接注入噪声，位置不确定性由 $F_{pv}$ 从速度传过来。
+
+`initializeComponents()` 把 `imu/gyr_cov`、`imu/acc_cov` 写成三轴相同的向量。零偏过程噪声在代码里固定为 $0.0001$，**不会读取** YAML 中的 `b_gyr_cov`、`b_acc_cov`。Avia 示例里这两组 YAML 值恰好也是 `0.0001`。
+
+### 4.5 反向去畸变
+
+正向积分得到一段轨迹 `IMUpose`。每个激光点是在这段轨迹的不同位置采集的。代码从末点和末段 IMU 位姿开始向前遍历，用所在区间起点的旋转、角速度、位置、速度和加速度插值。点的时间偏移是 `curvature/1000` 秒；在 `LIVO` 切分后，这个偏移已经改成相对本段起点。
+
+设点落在 `IMUpose` 的区间 $[t_h,t_{\mathrm{tail}}]$ 内，相对区间起点的时间为 $\Delta t_i$，则
+
+$$
+\begin{aligned}
+R_i&=R_h\operatorname{Exp}(\omega_h\Delta t_i),\\
+p_i&=p_h+v_h\Delta t_i+\tfrac12 a_h\Delta t_i^2.
+\end{aligned}
+$$
+
+记本段末 IMU 位姿为 $R_e,p_e$，雷达点 $q_{L_i}$ 先变到 IMU 系再变到世界系：
+
+$$
+q_{I_i}=R_{IL}q_{L_i}+t_{IL},\qquad
+q_{W_i}=R_i q_{I_i}+p_i.
+$$
+
+同一个静态点从末时刻雷达看，应满足
+
+$$
+q_{W_i}=R_e\bigl(R_{IL}q_{L_e}+t_{IL}\bigr)+p_e.
+$$
+
+解出 $q_{L_e}$：
+
+$$
+q_{L_e}=R_{IL}^\top\left[
+R_e^\top\bigl(R_i(R_{IL}q_{L_i}+t_{IL})+p_i-p_e\bigr)-t_{IL}
+\right].
+$$
+
+源码先算常量
+
+```cpp
+M3D extR_Ri(Lid_rot_to_IMU.transpose() * state_inout.rot_end.transpose());
+V3D exrR_extT(Lid_rot_to_IMU.transpose() * Lid_offset_to_IMU);
+...
+V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - state_inout.pos_end);
+V3D P_compensate = (extR_Ri * (R_i * (Lid_rot_to_IMU * P_i + Lid_offset_to_IMU) + T_ei) - exrR_extT);
+```
+
+与上式一致。若这段时间完全静止，$R_i=R_e$、$p_i=p_e$，补偿后退化为原点坐标。它补偿的是传感器自身运动，不能消除行人等独立运动物体。输出仍在**末时刻雷达系**，之后才用估计位姿变到世界系做匹配。
+
+`VIO` 阶段仍会做 IMU 前向传播，但不会进入上述反向遍历，因为此时没有新的激光点需要补偿。
+
+## 5. 激光测量、体素地图与点面残差
+
+`handleLIO()` 在去畸变点云非空时，先降采样，再按需建图，然后调用 `StateEstimation()`。
+
+### 5.1 降采样与坐标变换
+
+`downSizeFilterSurf` 用 `filter_size_surf` 做体素降采样，得到 `feats_down_body`。随后
+
+```cpp
+p = (rot * (extR * p + extT) + t);
+```
+
+把点变到世界系，供首帧建图使用。`StateEstimation()` 每轮迭代还会用当前位姿重新计算世界坐标。
+
+### 5.2 雷达系测量协方差
+
+`calcBodyCov()` 把量程误差和波束角度误差分开。设雷达系点为 $q_L$，距离 $\rho=\|q_L\|$，单位方向 $s=q_L/\rho$。若 $z$ 分量为 0，实现会先改成一个很小的正数，以便构造切平面基底。
+
+径向误差只沿视线：
+
+$$
+\Sigma_\rho=\sigma_\rho^2 ss^\top.
+$$
+
+角度误差发生在垂直于 $s$ 的切平面上。代码构造
+
+$$
+b_1\propto(1,1,-(s_x+s_y)/s_z),\qquad
+b_2=b_1\times s,
+$$
+
+再单位化后组成 $3\times2$ 矩阵 $N=[b_1\ b_2]$。叉乘矩阵 $[s]_\times$ 把切向扰动映到三维，再乘距离得到位置扰动：
+
+$$
+A=\rho[s]_\times N.
+$$
+
+角度标准差 $\sigma_\alpha$ 由 `beam_err` 以度给出，计算时转成弧度，并用 $\sin\sigma_\alpha$ 作为切向无量纲扰动。于是
+
+$$
+\Sigma_L=\sigma_\rho^2 ss^\top+A\bigl(\sin^2(\sigma_\alpha)I_2\bigr)A^\top.
+$$
+
+`dept_err` 给出 $\sigma_\rho$。相同角度误差在远处会产生更大的横向位置误差，因此远处的点不一定和近处的点等权。`StateEstimation()` 把每个降采样点的 $\Sigma_L$ 存进 `body_cov_list_`，并把 IMU 系坐标的叉乘矩阵存进 `cross_mat_list_`。
+
+### 5.3 首帧建图与平面拟合
+
+第一次获得非空去畸变点云时，`lidar_map_inited` 仍为假，`handleLIO()` 先调用 `BuildVoxelMap()`。此时平面来自当前帧自己。建图后继续执行 `StateEstimation()` 和 `UpdateVoxelMap()`。第一帧的匹配因此来自刚建立的地图。
+
+根体素索引按世界坐标计算：
+
+$$
+\ell_j=\frac{q_{W,j}}{\texttt{voxel\_size}},
+$$
+
+若某轴为负，再减 1，然后向零截断成整数键。这样负半轴与 `floor` 一致。哈希表找到或新建 `VoxelOctoTree`。根节点中心为 $(\ell+1/2)\cdot\texttt{voxel\_size}$，`quater_length_` 为边长的四分之一。
+
+`init_octo_tree()` 在点数**超过**当前层 `layer_init_num` 后调用 `init_plane()`。对节点内 $N$ 个世界点 $q_j$，
+
+$$
+c=\frac1N\sum_j q_j,\qquad
+S=\frac1N\sum_j q_j q_j^\top-cc^\top.
+$$
+
+`covariance_` 存的就是这个 $3\times3$ 散布矩阵 $S$。将特征值从小到大记为 $\lambda_1,\lambda_2,\lambda_3$。若 $\lambda_1$ 小于 `min_eigen_value`，对应单位特征向量作为法向 $n$，并令
+
+$$
+d=-n^\top c,\qquad \texttt{radius\_}=\sqrt{\lambda_3}.
+$$
+
+若不满足平面条件且未到 `max_layer`，`cut_octo_tree()` 按点相对中心的正负分到八个子节点，子节点边长减半，再尝试拟合。达到深度上限仍不成面的节点不能直接作为平面约束。墙面通常可以由较大节点近似，墙角附近的点集往往需要继续拆分。
+
+### 5.4 平面参数不确定性
+
+匹配门限和滤波权重都要用到平面自身的残差方差。源码在 `StateEstimation()`、`build_single_residual()` 和视觉侧的 `updateReferencePatch()` 中，都先计算同一投影。以 `build_single_residual()` 为例：
+
+```cpp
+J_nq.block<1, 3>(0, 0) = p_w - plane.center_;
+J_nq.block<1, 3>(0, 3) = -plane.normal_;
+double sigma_l = J_nq * plane.plane_var_ * J_nq.transpose();
+```
+
+这里的 `sigma_l` 就是下文的 $\sigma_{\mathrm{plane}}^2$。它回答的问题是：即使查询点 $q_W$ 本身没有误差，仅因为拟合出的法向 $n$ 和中心 $c$ 带有不确定性，点面残差还会抖动多少。
+
+#### 残差对平面参数的一阶变化
+
+点面残差写成
+
+$$
+r=n^\top(q_W-c)=n^\top q_W+d,\qquad d=-n^\top c.
+$$
+
+把平面参数收成六维向量 $\pi=(n,c)$。查询点先固定，只让平面参数发生小扰动 $\delta n,\delta c$：
+
+$$
+\begin{aligned}
+\delta r
+&=(q_W-c)^\top\delta n-n^\top\delta c\\
+&=J_{nc}\,\delta\pi,\\
+J_{nc}
+&=\begin{bmatrix}(q_W-c)^\top & -n^\top\end{bmatrix}.
+\end{aligned}
+$$
+
+这正是 `J_nq` 的两段。前三段是杠杆臂：法向稍微倾斜时，离中心越远，残差变化越大。后三段带负号：中心沿法向移动时，点到平面的有符号距离反向变化。
+
+若 $\pi$ 的协方差是 $\Sigma_{\mathrm{plane}}=\operatorname{Cov}(\pi)$，一阶误差传播给出
+
+$$
+\sigma_{\mathrm{plane}}^2
+=\operatorname{Var}(J_{nc}\,\delta\pi)
+=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top.
+$$
+
+因此，要得到 $\sigma_{\mathrm{plane}}^2$，先要知道 $\Sigma_{\mathrm{plane}}$，也就是 `plane_var_`。
+
+#### 地图点的世界系协方差
+
+`plane_var_` 的输入是每个地图点自己的 $3\times3$ 协方差 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。$\Sigma_{L,j}$ 的测距和波束模型见第 5.2 节。下面从世界坐标出发，推导实现里实际累加的三项。
+
+##### 世界坐标与误差来源
+
+第 $j$ 个点从雷达系到世界系经过
+
+$$
+q_{I,j}=R_{IL}q_{L,j}+t_{IL},\qquad
+q_{W,j}=R q_{I,j}+p.
+$$
+
+$R=R_{WI}$、$p=t_{WI}$ 是当前 IMU 位姿，$R_{IL}$、$t_{IL}$ 是固定外参。世界点因此同时依赖三组量：雷达测量 $q_{L,j}$、姿态 $R$ 和位置 $p$。外参在这里当作已知常量。
+
+记这三组量的一阶误差为 $\delta q_{L,j}$、$\delta\theta$、$\delta p$。测量协方差 $\Sigma_{L,j}=\operatorname{Cov}(\delta q_{L,j})$ 由 `calcBodyCov()` 给出。姿态和位置协方差取状态协方差的对角块：
+
+$$
+\Sigma_R=P_{0:2,\,0:2},\qquad
+\Sigma_p=P_{3:5,\,3:5}.
+$$
+
+代码没有使用 $P$ 中姿态与位置的交叉块，也把测量误差、姿态误差和位置误差按相互独立处理。于是世界点协方差等于三项各自传播后再相加。
+
+##### 测量误差转到世界系
+
+外参和位姿固定时，雷达系的小扰动只经过两次旋转：
+
+$$
+\delta q_{W,j}=R R_{IL}\,\delta q_{L,j}.
+$$
+
+协方差按相似变换传播：
+
+$$
+\operatorname{Cov}(R R_{IL}\,\delta q_{L,j})
+=(R R_{IL})\Sigma_{L,j}(R R_{IL})^\top.
+$$
+
+这就是公式的第一项。`BuildVoxelMap()` 和 `handleLIO()` 都写成
+
+```cpp
+var = (state.rot_end * extR) * var * (state.rot_end * extR).transpose() + ...
+```
+
+测量噪声的主轴跟着传感器姿态一起转到世界系。沿视线的距离误差仍大致沿当前视线方向，横向误差仍垂直于视线。
+
+##### 位置误差
+
+$q_{W,j}=R q_{I,j}+p$ 对位置的导数是单位阵：
+
+$$
+\frac{\partial q_{W,j}}{\partial p}=I.
+$$
+
+因此位置扰动原样加到世界点上，$\delta q_{W,j}=\delta p$，对应协方差就是 $\Sigma_p$。这一项与点的远近无关，代码直接加上 `state.cov.block<3, 3>(3, 3)`。
+
+##### 姿态误差
+
+状态用右乘更新姿态：$R\leftarrow R\operatorname{Exp}(\delta\theta)$。小角度下
+
+$$
+R\operatorname{Exp}(\delta\theta)\,q_{I,j}
+\approx R\bigl(I+[\delta\theta]_\times\bigr)q_{I,j}
+=R q_{I,j}+R(\delta\theta\times q_{I,j}).
+$$
+
+又因为 $\delta\theta\times q_{I,j}=-q_{I,j}\times\delta\theta=-[q_{I,j}]_\times\delta\theta$，所以完整的世界系一阶变化是
+
+$$
+\delta q_{W,j}=-R[q_{I,j}]_\times\delta\theta.
+$$
+
+若按这个雅可比传播，姿态项应为
+
+$$
+R[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top R^\top.
+$$
+
+它的含义是：姿态抖动先在 IMU 系里把点绕原点拨动，再由 $R$ 把这段位移转到世界系。点离 IMU 原点越远，$[q_{I,j}]_\times\delta\theta$ 越大。
+
+实现里的姿态项没有再乘 $R$。`handleLIO()` 在写回地图时使用
+
+```cpp
+(-point_crossmat) * state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose()
+```
+
+其中 `point_crossmat` 来自 `cross_mat_list_`，而 `StateEstimation()` 在构造该列表时已经把点变到 IMU 系：
+
+```cpp
+point_this = extR_ * point_this + extT_;
+point_crossmat << SKEW_SYM_MATRX(point_this);
+```
+
+因此后续建图用的是 $q_j=q_{I,j}$。两个负号相乘后，代码实际累加的是
+
+$$
+[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top.
+$$
+
+这相当于把 IMU 系里的位移 $-q_{I,j}\times\delta\theta$ 直接当作世界系位移，省去了左边的 $R$。当世界系与 IMU 系接近，或只关心这项的数量级时，结果仍随距离和 $\Sigma_R$ 增大；按右乘扰动的完整传播，还应再做一次 $R(\cdot)R^\top$。
+
+首帧 `BuildVoxelMap()` 更早，叉乘矩阵直接由雷达系坐标构成：
+
+```cpp
+V3D point_this(feats_down_body_->points[i].x, ...);
+...
+point_crossmat << SKEW_SYM_MATRX(point_this);
+var = (state_.rot_end * extR_) * var * (state_.rot_end * extR_).transpose() +
+      (-point_crossmat) * state_.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose()
+      + state_.cov.block<3, 3>(3, 3);
+```
+
+所以首帧姿态项里的 $q_j$ 是 $q_{L,j}$。Avia 配置中 $R_{IL}=I$、$t_{IL}$ 接近零，$q_{L,j}$ 与 $q_{I,j}$ 接近；外参旋转不为单位阵时，这两处使用的杠杆臂会不同。
+
+##### 三项相加得到实现公式
+
+把测量项、实现中的姿态项和位置项按独立误差相加，就得到
+
+$$
+\Sigma_j
+=(R R_{IL})\Sigma_{L,j}(R R_{IL})^\top
++[q_j]_\times\Sigma_R[q_j]_\times^\top
++\Sigma_p.
+$$
+
+其中 $q_j$ 在首帧取雷达系坐标，在后续 `handleLIO()` 写回时取 IMU 系坐标。点越远，或位姿越不准，$\Sigma_j$ 越大。随后 `init_plane()` 用每个点的这个协方差计算
+
+$$
+\Sigma_{\mathrm{plane}}=\sum_j J_j\Sigma_j J_j^\top,
+$$
+
+所以地图点自身越不确定，拟合出的平面也越不可信。
+
+`StateEstimation()` 每轮匹配时填写的 `pv.var` 又有一处差别：测量项只乘了 `state_.rot_end`，没有乘 `extR_`：
+
+```cpp
+cov = state_.rot_end * cov * state_.rot_end.transpose()
+    + (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
+```
+
+`cross_mat_list_` 里已经是 IMU 系点。$R_{IL}=I$ 时，这一测量项与 $RR_{IL}$ 一致；外参旋转不为单位阵时，匹配阶段的点协方差与建图阶段不同。该 `pv.var` 用于匹配门限，不直接进入滤波权重。
+
+#### 中心对单个点的导数
+
+中心是节点内 $N$ 个点的平均：
+
+$$
+c=\frac{1}{N}\sum_{k=1}^{N}q_k.
+$$
+
+只扰动第 $j$ 个点时，
+
+$$
+\frac{\partial c}{\partial q_j}=\frac{1}{N}I.
+$$
+
+这就是 `init_plane()` 里的 `J_Q`，后面放进 $J_j$ 的下三行。
+
+#### 散布矩阵对单个点的导数
+
+散布矩阵可写成
+
+$$
+S=\frac{1}{N}\sum_{k=1}^{N}q_k q_k^\top-cc^\top.
+$$
+
+对 $q_j$ 求微分，并代入 $\delta c=\delta q_j/N$：
+
+$$
+\begin{aligned}
+\delta S
+&=\frac{1}{N}\bigl(\delta q_j\,q_j^\top+q_j\,\delta q_j^\top\bigr)
+-\delta c\,c^\top-c\,\delta c^\top\\
+&=\frac{1}{N}\Bigl[
+\delta q_j(q_j-c)^\top+(q_j-c)\delta q_j^\top
+\Bigr].
+\end{aligned}
+$$
+
+记 $v_j=q_j-c$，则
+
+$$
+\delta S=\frac{1}{N}\bigl(\delta q_j\,v_j^\top+v_j\,\delta q_j^\top\bigr).
+$$
+
+点沿平面切向移动时，$S$ 的主方向会转；点沿法向移动时，厚度和法向都会变。后面的特征向量扰动正是把这种变化传到 $n$ 上。
+
+#### 法向作为最小特征向量的一阶扰动
+
+$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。法向是最小特征值对应的向量：$n=u_{\min}$，$\lambda_{\min}=\lambda_1$。对称矩阵的一阶特征向量扰动为
+
+$$
+\delta n
+=\sum_{m\neq\min}
+u_m\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}.
+$$
+
+$\delta n$ 落在另外两个特征方向上，因此一阶上仍与 $n$ 正交，符合单位法向的约束。把前面的 $\delta S$ 代入：
+
+$$
+u_m^\top(\delta S)\,n
+=\frac{1}{N}\Bigl[
+(u_m^\top\delta q_j)(v_j^\top n)
++(u_m^\top v_j)(n^\top\delta q_j)
+\Bigr].
+$$
+
+于是
+
+$$
+\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}
+=\frac{v_j^\top(u_m n^\top+n u_m^\top)\delta q_j}{N(\lambda_{\min}-\lambda_m)}.
+$$
+
+源码中的 `F_m` 就是这个 $1\times3$ 行向量：
+
+$$
+F_m
+=\frac{v_j^\top}{N(\lambda_{\min}-\lambda_m)}
+(u_m n^\top+n u_m^\top),
+\qquad m\neq\min,
+$$
+
+而最小特征值那一行取 $F_{\min}=0$。把各行叠成 $3\times3$ 矩阵 $F$，再用特征向量矩阵 $U=[u_0\ u_1\ u_2]$ 变回世界坐标：
+
+$$
+\frac{\partial n}{\partial q_j}=UF.
+$$
+
+这对应 `J.block<3, 3>(0, 0) = evecs.real() * F`。`EigenSolver` 给出的列顺序按求解结果排列，代码用 `evalsMin` 记录最小特征值所在的列，再取该列作为法向。
+
+分母 $\lambda_{\min}-\lambda_m$ 说明：平面越“扁”，$\lambda_1$ 越小于 $\lambda_2,\lambda_3$，法向越稳定；若 $\lambda_1$ 接近 $\lambda_2$，同样的点扰动会让法向转得更多，$\partial n/\partial q_j$ 变大。
+
+#### 累加得到 plane_var_
+
+把法向和中心的导数拼成 $6\times3$ 雅可比：
+
+$$
+J_j
+=\begin{bmatrix}
+\partial n/\partial q_j\\
+\partial c/\partial q_j
+\end{bmatrix}
+=\begin{bmatrix}
+UF\\
+I/N
+\end{bmatrix}.
+$$
+
+`init_plane()` 先把 `plane_var_` 清零，再按点独立的假设做一阶协方差传播：
+
+$$
+\Sigma_{\mathrm{plane}}
+=\sum_{j=1}^{N}J_j\Sigma_j J_j^\top.
+$$
+
+对应代码是 `plane->plane_var_ += J * points[i].var * J.transpose()`。每次重新拟合都会整表重算，输入始终是该节点当前保存的全部 `temp_points_`。这个求和按点独立累加，共享的位姿误差也按同样方式进入各项，因此它是实现中的一阶近似。
+
+#### 再投影回残差
+
+有了 $\Sigma_{\mathrm{plane}}$，查询点 $q_W$ 固定时，平面参数误差引起的残差方差就是开头的投影：
+
+$$
+\sigma_{\mathrm{plane}}^2
+=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top
+=\begin{bmatrix}(q_W-c)^\top & -n^\top\end{bmatrix}
+\Sigma_{\mathrm{plane}}
+\begin{bmatrix}q_W-c\\ -n\end{bmatrix}.
+$$
+
+展开后可以看到三项来源：法向协方差、中心协方差，以及法向与中心的交叉协方差。查询点离中心越远，$(q_W-c)^\top$ 越大，法向误差被放大得越多。
+
+`build_single_residual()` 在得到 $\sigma_{\mathrm{plane}}^2$ 之后，还会加上当前点自己的法向方差，得到完整的 $\sigma_r^2$，再用于 `sigma_num` 门限。`StateEstimation()` 计算权重时，`sigma_l` 只保留平面项，点的测量噪声另用 $n^\top\Sigma_m n$ 加入。视觉更新参考块时，`updateReferencePatch()` 使用同一套 $J_{nc}$ 和 `plane_var_`，门限固定为 $3\sqrt{\sigma_l}$。
+
+### 5.5 点面匹配
+
+每轮迭代都用当前位姿重算 $q_W$ 和 `pv.var`，再调用 `BuildResidualListOMP()`。对每个点：
+
+1. 用与建图相同的规则计算根体素键并查找哈希表。
+2. `build_single_residual()` 若当前节点是平面，就检查该平面；否则向子节点递归。
+3. 若根体素存在但本次失败，再按点相对体素中心的位置尝试一个邻近根体素。邻近方向由 `quater_length_` 判断，每次各轴最多移动一格。
+
+对候选平面，先算有符号残差 $r_L=n^\top q_W+d$ 和中心距。一个匹配要通过两道检查：
+
+1. **平面范围。** 切向距离 $\sqrt{\|q_W-c\|^2-r_L^2}$ 不得超过 `3 * radius_`。点即使离无限延伸的平面很近，离实际观测区域太远也不接受。
+2. **法向距离。** 完整残差方差为
+
+$$
+\sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n,
+$$
+
+其中 $\Sigma_W$ 是当前的 `pv.var`。要求 $|r_L|<\texttt{sigma\_num}\cdot\sigma_r$。YAML 未给出 `lio/sigma_num` 时，代码默认值为 3。
+
+多个平面通过检查时，比较
+
+$$
+\frac1{\sigma_r}\exp\Bigl(-\frac{r_L^2}{2\sigma_r^2}\Bigr),
+$$
+
+保留得分最高的一个。通过筛选的点面对应进入 `ptpl_list_`，并在点记录中保存法向。存进残差列表的 `dis_to_plane_` 是**有符号**距离，匹配门限里用的是绝对值。
+
+### 5.6 点面残差对位姿的雅可比
+
+当前迭代位姿下
+
+$$
+q_W=R q_I+p,\qquad r_L=n^\top q_W+d.
+$$
+
+右乘扰动 $R\leftarrow R\operatorname{Exp}(\delta\theta)$ 给出
+
+$$
+\delta q_W=-R[q_I]_\times\delta\theta+\delta p,
+$$
+
+因此
+
+$$
+\delta r_L=n^\top\delta q_W
+=-\,n^\top R[q_I]_\times\delta\theta+n^\top\delta p.
+$$
+
+又因为 $n^\top R= (R^\top n)^\top$，且 $[q_I]_\times^\top=-[q_I]_\times$，
+
+$$
+-n^\top R[q_I]_\times
+=\bigl([q_I]_\times R^\top n\bigr)^\top.
+$$
+
+所以一个点面约束对 19 维误差状态的雅可比只有前六列非零：
+
+$$
+H_L=\begin{bmatrix}([q_I]_\times R^\top n)^\top & n^\top & 0_{1\times13}\end{bmatrix}.
+$$
+
+源码为：
+
+```cpp
+V3D A(point_crossmat * state_.rot_end.transpose() * ptpl_list_[i].normal_);
+Hsub.row(i) << VEC_FROM_ARRAY(A), ptpl_list_[i].normal_[0], ptpl_list_[i].normal_[1], ptpl_list_[i].normal_[2];
+```
+
+`Hsub` 因此是 $N_{\mathrm{eff}}\times6$ 矩阵。水平地面的法向沿竖直方向时，平移雅可比 $n^\top$ 对水平位移为零。一片这样的地面即使点很多，也不能仅靠点面距离确定沿地面的平移。
+
+## 6. 迭代误差状态卡尔曼更新
+
+激光更新把 IMU 预测当作固定先验 $x^-$，协方差为预测后的 $P$。第 $j$ 次迭代在当前状态 $x_j$ 处线性化点面残差。把有效残差叠成向量 $r$，雅可比叠成 $H$，权重矩阵 $W=\operatorname{diag}(w_i)$。
+
+**筛选用的方差与求解用的权重不同。** 计算 `R_inv` 时，用固定先验位姿 $R^-,p^-$ 重新计算
+
+$$
+q_W^-=R^-q_I+p^-,\qquad
+J_{nc}^-=\begin{bmatrix}(q_W^--c)^\top & -n^\top\end{bmatrix},
+$$
+
+此时 `sigma_l` 仍是 $\sigma_{\mathrm{plane}}^2=J_{nc}^-\Sigma_{\mathrm{plane}}(J_{nc}^-)^\top$。点噪声只保留旋转到世界系的测量部分
+
+$$
+\Sigma_m=(R^-R_{IL})\Sigma_L(R^-R_{IL})^\top.
+$$
+
+权重为
+
+$$
+w_i=\frac1{0.001+\sigma_{\mathrm{plane}}^2+n^\top\Sigma_m n}.
+$$
+
+位姿先验的不确定性通过滤波器的 $P$ 参与求解。匹配门限里的 $n^\top\Sigma_W n$ 使用当前迭代的 `pv.var`，其中含有姿态和位置协方差。
+
+源码把负号放进测量向量：`meas_vec(i) = -ptpl_list_[i].dis_to_plane_`。因此后面的 $H^\top W(-r)$ 等价于把残差推向零。
+
+迭代误差状态卡尔曼滤波可看成带先验的高斯牛顿步。令
+
+$$
+M=(H^\top WH+P^{-1})^{-1},\qquad
+G=MH^\top WH,\qquad
+e_j=x^-\boxminus x_j,
+$$
+
+则
+
+$$
+\begin{aligned}
+\delta x_j&=-MH^\top Wr+(I-G)e_j,\\
+x_{j+1}&=x_j\boxplus\delta x_j.
+\end{aligned}
+$$
+
+第一项减小当前残差，第二项在反复线性化时保留原先验的约束。源码对应关系是：
+
+- `K_1` 即 $M$。实现先算 $H^\top WH+P^{-1}$ 再求逆。
+- `H_T_H` 只在左上 $6\times6$ 填入 $H_{\mathrm{sub}}^\top W H_{\mathrm{sub}}$，其余观测块为零。
+- `G.block<19,6>(0,0) = K_1.block<19,6>(0,0) * H_T_H.block<6,6>(0,0)`。
+- `vec = state_propagat - state_` 即 $e_j$。
+- `solution = K_1.block<19,6> * HTz + vec - G.block<19,6> * vec.block<6>`。
+
+虽然 `Hsub` 只有六列，$M$ 中的交叉项仍能让速度、零偏和重力得到修正。求逆矩阵的维度是 19，与点数无关。
+
+当旋转增量小于约 $0.01^\circ$ 且平移增量小于 $0.015\,\mathrm{cm}$ 时，本轮记为收敛：
+
+```cpp
+if ((rot_add.norm() * 57.3 < 0.01) && (t_add.norm() * 100 < 0.015)) { flg_EKF_converged = true; }
+```
+
+`rematch_num` 在收敛时加一；若一直未收敛，倒数第二轮也会推进一次计数。`rematch_num >= 2` 或达到最大迭代次数时停止。停止时才更新协方差
+
+$$
+P^+=(I-G)P.
+$$
+
+同一批点面约束只在停止时更新一次协方差。迭代过程中 $P$ 保持为预测协方差，只更新名义状态。
+
+## 7. 地图写回与发布
+
+`StateEstimation()` 返回后，`handleLIO()` 把激光后验写回 `_state`，然后用**新位姿**重算所有降采样点的世界坐标和协方差，再调用 `UpdateVoxelMap()`。用于改正位姿的 `ptpl_list_` 只是匹配成功的子集；地图增量和交给视觉的 `_pv_list` 来自更大的 `pv_list_`。尚未与旧平面匹配的新区域也能逐渐建图。
+
+写回时的协方差与首帧不同：测量项使用 `_state.rot_end * extR`，姿态杠杆臂使用 IMU 系叉乘矩阵。
+
+`UpdateOctoTree()` 的规则是：
+
+- 未初始化节点继续积累点，超过当前层阈值后调用 `init_octo_tree()`。
+- 已判定为平面且仍允许更新的节点，新增点数超过 5 时用节点内全部临时点重新 `init_plane()`。
+- 临时点数达到 `max_points_num` 后释放点并停止更新，已拟合平面仍可查询。
+- 非平面节点把新点插入对应子节点；到达 `max_layer` 后按同样的“新增超过 5 再拟合”规则尝试更新。
+
+若开启 `map_sliding_en`，移动距离达到 `sliding_thresh` 后，`mapSliding()` 删除以当前根体素为中心、各轴超出 `half_map_size` 的根体素。半宽单位是根体素个数。Avia 示例默认关闭滑窗。
+
+发布发生在地图更新之后：
+
+- `/aft_mapped_to_init` 和 TF `camera_init` $\to$ `aft_mapped` 使用激光后验的 `_state`。消息时间戳写的是 `ros::Time::now()`。
+- `/path`、`/mavros/vision_pose/pose` 同样使用该后验。
+- `dense_map_en` 为真时，`/cloud_registered` 发布去畸变后的稠密世界点；否则发布降采样点。`ONLY_LIO` 下点云带强度，不做 RGB 着色。
+- 若启用 `evo/pose_output_en`，按 `时间 x y z qx qy qz qw` 追加轨迹，时间使用 `last_lio_update_time`。
+
+`LIVO` 模式下，上述里程计在本周期视觉校正之前发布，因此不含本帧图像更新。
+
+## 8. 参数对照
+
+以下取值来自 Avia 示例。参数读取位置分别是 `LIVMapper::readParameters()` 和 `loadVoxelConfig()`。
+
+- **模式与同步**：`img_en: 1`、`lidar_en: 1`、`imu_en: true` 时实际运行 `LIVO`。要跑本文主线的 `ONLY_LIO`，需要关闭图像。`imu_int_frame: 30` 控制初始化样本数。
+- **点密度**：`blind: 0.8` 去掉近距离点，`point_filter_num: 1` 表示预处理几乎不抽点，`filter_size_surf: 0.1` 是当前帧降采样边长，单位米。
+- **IMU 噪声**：`gyr_cov: 0.3`、`acc_cov: 0.5` 进入 $Q_k$。`gravity_est_en`、`ba_bg_est_en` 未在该 YAML 写出时，代码默认开启。
+- **地图分辨率**：`voxel_size: 0.5` 是根体素边长，`max_layer: 2` 允许再细分两层，`layer_init_num: [5,5,5,5,5]` 是各层开始拟合平面的点数阈值，判断条件是点数大于该值。
+- **观测可信度**：`dept_err: 0.02`、`beam_err: 0.05` 分别是测距误差（米）和角度误差（度）。`min_eigen_value: 0.0025` 用于判平面。`max_iterations: 5` 限制激光迭代次数。
+- **外参**：`extrinsic_R` 为单位阵时，第 5.4 节中雷达系与 IMU 系杠杆臂的差别最小。更换传感器后应先核实外参方向和时间基准。
+
+## 9. ONLY_LO
+
+同时关闭图像和 IMU 时，`Process2()` 走 `Forward_without_imu()`。点云先按 `curvature` 排序。目标时刻取排序后末点时间。相邻两帧起点的时间差作为 $\Delta t$；第一帧固定用 $0.1\,\mathrm{s}$。
+
+此时没有独立角速度状态，`bias_g` 槽位被当作恒定角速度 $\omega$。名义预测退化为
+
+$$
+R\leftarrow R\operatorname{Exp}(\omega\Delta t),\qquad
+p\leftarrow p+v\Delta t.
+$$
+
+协方差传播只保留
+
+$$
+F_{\theta\theta}=\operatorname{Exp}(-\omega\Delta t),\qquad
+F_{\theta,10:12}=I\Delta t,\qquad
+F_{pv}=I\Delta t,
+$$
+
+过程噪声只注入 `bias_g` 槽位和速度：
+
+$$
+Q_{10:12}=\Sigma_g\Delta t^2,\qquad
+Q_{vv}=\Sigma_a\Delta t^2.
+$$
+
+除 `L515` 外，还会按恒定角速度和恒定速度把各点补偿到末时刻。对相对末点提前 $\Delta t_j$ 的点：
+
+$$
+q_L'\approx\operatorname{Exp}(-\omega\Delta t_j)\,q_L-R^\top v\Delta t_j.
+$$
+
+这是无 IMU 时的近似去畸变，轨迹由恒速模型给出。之后 `LO` 与 `LIO` 一样进入 `handleLIO()`，平面匹配和迭代更新保持不变。长时间运行更依赖几何约束是否足够。
