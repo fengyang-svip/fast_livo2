@@ -925,9 +925,18 @@ $$
 
 因此，要得到 $\sigma_{\mathrm{plane}}^2$，先要知道 $\Sigma_{\mathrm{plane}}$，也就是 `plane_var_`。
 
+`plane_var_` 是平面参数 $\pi=(n,c)$ 的 $6\times6$ 协方差。`init_plane()` 按点把位置误差传到 $\pi$ 上再累加，求解顺序是：
+
+1. 先求每个地图点自己的世界系协方差 $\Sigma_j$，也就是 `pv.var`。它由雷达测量噪声、姿态不确定性和位置不确定性三项合成。
+2. 再求平面参数对单个点的导数 $J_j=\partial\pi/\partial q_j$。中心 $c$ 是点的平均，所以先有 $\partial c/\partial q_j$。法向 $n$ 是散布矩阵 $S$ 的最小特征向量，所以还要先求 $\partial S/\partial q_j$，再求特征向量的一阶扰动 $\partial n/\partial q_j$。
+3. 把 $\partial n/\partial q_j$ 和 $\partial c/\partial q_j$ 拼成 $6\times3$ 的 $J_j$。
+4. 按点独立做一阶传播并累加：$\Sigma_{\mathrm{plane}}=\sum_j J_j\Sigma_j J_j^\top$。
+
+下面按这个顺序展开。
+
 #### 地图点的世界系协方差
 
-`plane_var_` 的输入是每个地图点自己的 $3\times3$ 协方差 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。$\Sigma_{L,j}$ 的测距和波束模型见第 5.2 节。下面从世界坐标出发，推导实现里实际累加的三项。
+求解 `plane_var_` 的第一步是准备每个地图点的 $\Sigma_j$，也就是 `pv.var`。`BuildVoxelMap()` 和 `handleLIO()` 都会填写它：先用 `calcBodyCov()` 得到雷达系测量协方差 $\Sigma_{L,j}$，再按当前位姿转到世界系，并叠加上姿态、位置不确定性。$\Sigma_{L,j}$ 的测距和波束模型见第 5.2 节。下面从世界坐标出发，推导实现里实际累加的三项。
 
 ##### 世界坐标与误差来源
 
@@ -1070,7 +1079,7 @@ cov = state_.rot_end * cov * state_.rot_end.transpose()
 
 #### 中心对单个点的导数
 
-中心是节点内 $N$ 个点的平均：
+有了每个点的 $\Sigma_j$ 之后，下一步是求 $J_j=\partial\pi/\partial q_j$。$\pi$ 的后三块是中心 $c$，先看 $c$ 对单个点的导数。中心是节点内 $N$ 个点的平均：
 
 $$
 c=\frac{1}{N}\sum_{k=1}^{N}q_k.
@@ -1086,7 +1095,7 @@ $$
 
 #### 散布矩阵对单个点的导数
 
-散布矩阵可写成
+$\pi$ 的前三块是法向 $n$。$n$ 由散布矩阵 $S$ 的最小特征向量给出，所以在求 $\partial n/\partial q_j$ 之前，先看单个点如何改变 $S$。散布矩阵可写成
 
 $$
 S=\frac{1}{N}\sum_{k=1}^{N}q_k q_k^\top-cc^\top.
@@ -1115,7 +1124,7 @@ $$
 
 #### 法向作为最小特征向量的一阶扰动
 
-$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。法向是最小特征值对应的向量：$n=u_{\min}$，$\lambda_{\min}=\lambda_1$。对称矩阵的一阶特征向量扰动为
+有了 $\delta S$ 之后，就可以把点的位置误差传到法向 $n$ 上。$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。法向是最小特征值对应的向量：$n=u_{\min}$，$\lambda_{\min}=\lambda_1$。对称矩阵的一阶特征向量扰动为
 
 $$
 \delta n
@@ -1161,7 +1170,7 @@ $$
 
 #### 累加得到 plane_var_
 
-把法向和中心的导数拼成 $6\times3$ 雅可比：
+$\partial n/\partial q_j$ 和 $\partial c/\partial q_j$ 都已经得到。把它们拼成 $6\times3$ 雅可比 $J_j$，再按点把 $\Sigma_j$ 传到 $\pi$ 上，就得到 `plane_var_`：
 
 $$
 J_j
