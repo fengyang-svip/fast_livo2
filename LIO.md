@@ -1030,29 +1030,83 @@ $$
 
 ##### 姿态误差
 
-状态用右乘更新姿态：$R\leftarrow R\operatorname{Exp}(\delta\theta)$。小角度下
+这一项只看姿态误差。测量 $q_{L,j}$、位置 $p$ 和外参都固定，因此 IMU 系点
 
 $$
+q_{I,j}=R_{IL}q_{L,j}+t_{IL}
+$$
+
+也固定。世界点只随姿态变化：
+
+$$
+q_{W,j}=R q_{I,j}+p.
+$$
+
+本仓库用右乘更新姿态，真实姿态等于名义姿态再转一个小角度：
+
+$$
+R_{\mathrm{true}}=R\operatorname{Exp}(\delta\theta).
+$$
+
+扰动后的世界点是
+
+$$
+q_{W,j}+\delta q_{W,j}
+=R\operatorname{Exp}(\delta\theta)\,q_{I,j}+p.
+$$
+
+第 4.3 节已经给出小角度近似 $\operatorname{Exp}(\delta\theta)\approx I+[\delta\theta]_\times$。代入后
+
+$$
+\begin{aligned}
 R\operatorname{Exp}(\delta\theta)\,q_{I,j}
-\approx R\bigl(I+[\delta\theta]_\times\bigr)q_{I,j}
-=R q_{I,j}+R(\delta\theta\times q_{I,j}).
+&\approx R\bigl(I+[\delta\theta]_\times\bigr)q_{I,j}\\
+&=R q_{I,j}+R\bigl([\delta\theta]_\times q_{I,j}\bigr)\\
+&=R q_{I,j}+R(\delta\theta\times q_{I,j}).
+\end{aligned}
 $$
 
-又因为 $\delta\theta\times q_{I,j}=-q_{I,j}\times\delta\theta=-[q_{I,j}]_\times\delta\theta$，所以完整的世界系一阶变化是
+两边减去名义世界点 $q_{W,j}=R q_{I,j}+p$，位置 $p$ 消掉，得到一阶变化
+
+$$
+\delta q_{W,j}=R(\delta\theta\times q_{I,j}).
+$$
+
+叉乘反交换：$\delta\theta\times q_{I,j}=-q_{I,j}\times\delta\theta$。又因为 $[q_{I,j}]_\times\delta\theta=q_{I,j}\times\delta\theta$，所以
+
+$$
+\delta\theta\times q_{I,j}=-[q_{I,j}]_\times\delta\theta.
+$$
+
+代回去，完整的世界系一阶变化是
 
 $$
 \delta q_{W,j}=-R[q_{I,j}]_\times\delta\theta.
 $$
 
-若按这个雅可比传播，姿态项应为
+对 $\delta\theta$ 的雅可比因此是
 
 $$
-R[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top R^\top.
+\frac{\partial q_{W,j}}{\partial\delta\theta}=-R[q_{I,j}]_\times.
 $$
 
-它的含义是：姿态抖动先在 IMU 系里把点绕原点拨动，再由 $R$ 把这段位移转到世界系。点离 IMU 原点越远，$[q_{I,j}]_\times\delta\theta$ 越大。
+几何上，姿态抖动先在 IMU 系里把点绕原点拨动，位移是 $-q_{I,j}\times\delta\theta$，再由 $R$ 转到世界系。点离 IMU 原点越远，$[q_{I,j}]_\times\delta\theta$ 越大。
 
-实现里的姿态项没有再乘 $R$。`handleLIO()` 在写回地图时使用
+协方差按这个雅可比做相似变换。两个负号相乘后变成正号：
+
+$$
+\begin{aligned}
+\operatorname{Cov}(\delta q_{W,j})
+&=\bigl(-R[q_{I,j}]_\times\bigr)
+\Sigma_R
+\bigl(-R[q_{I,j}]_\times\bigr)^\top\\
+&=R[q_{I,j}]_\times\Sigma_R[q_{I,j}]_\times^\top R^\top.
+\end{aligned}
+$$
+
+若按右乘扰动完整传播，姿态项就是上式。
+
+实现里的姿态项少了左右两侧的 $R$。`handleLIO()` 在写回地图时使用
 
 ```cpp
 (-point_crossmat) * state.cov.block<3, 3>(0, 0) * (-point_crossmat).transpose()
