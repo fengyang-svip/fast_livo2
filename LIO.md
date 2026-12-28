@@ -430,14 +430,114 @@ if (ba_bg_est_en) F_x.block<3, 3>(0, 10) = -Eye3d * dt;
 
 #### 位置对速度
 
-名义位置满足 $p_{k+1}=p_k+v_k\Delta t+\cdots$，所以一阶上
+目标是：把当前的位置误差 $\delta p_k$ 和速度误差 $\delta v_k$ 推进成下一步位置误差 $\delta p_{k+1}$，从而得到 $F_{pp}$ 与 $F_{pv}$。位置和速度都在世界系里，误差按加法定义：
 
 $$
-\delta p_{k+1}=\delta p_k+\delta v_k\Delta t,\qquad
+p=p_{\mathrm{nom}}+\delta p,\qquad
+v=v_{\mathrm{nom}}+\delta v.
+$$
+
+名义位置按第 4.2 节积分：
+
+$$
+p_{k+1}=p_k+v_k\Delta t+\tfrac12 a_W\Delta t^2,
+$$
+
+其中 $a_W=R_{k+1}f+g$ 是世界系加速度。源码对应 `pos_imu = pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt`。
+
+当前时刻把真实量写成名义量加误差：
+
+$$
+p_k^{\mathrm{true}}=p_k+\delta p_k,\qquad
+v_k^{\mathrm{true}}=v_k+\delta v_k,\qquad
+a_W^{\mathrm{true}}=a_W+\delta a_W.
+$$
+
+$\delta a_W$ 来自姿态、加速度零偏和重力的误差，具体形式见下一小节。这里先把它当作已知小量。
+
+$k+1$ 时刻的真实位置可以用两条路径分别写出来。后面要把这两条路径的结果对齐，**两边相等是关键一步**：它把“真实状态怎么积分”和“名义状态加误差怎么表示同一位置”接在一起，才能解出 $\delta p_{k+1}$。
+
+**路径一：从真实状态积分。** 用当前真实位置、速度和加速度推进：
+
+$$
+p_{k+1}^{\mathrm{true}}
+=p_k^{\mathrm{true}}+v_k^{\mathrm{true}}\Delta t+\tfrac12 a_W^{\mathrm{true}}\Delta t^2.
+$$
+
+代入上面的误差定义，得到
+
+$$
+p_{k+1}^{\mathrm{true}}
+=(p_k+\delta p_k)+(v_k+\delta v_k)\Delta t+\tfrac12(a_W+\delta a_W)\Delta t^2.
+$$
+
+**路径二：从名义状态加误差表示。** 先把名义位置积到 $k+1$，再按加法扰动定义下一步误差 $\delta p_{k+1}$：
+
+$$
+p_{k+1}=p_k+v_k\Delta t+\tfrac12 a_W\Delta t^2,\qquad
+p_{k+1}^{\mathrm{true}}=p_{k+1}+\delta p_{k+1}.
+$$
+
+因此
+
+$$
+p_{k+1}^{\mathrm{true}}
+=p_k+v_k\Delta t+\tfrac12 a_W\Delta t^2+\delta p_{k+1}.
+$$
+
+两条路径描述的是同一个 $p_{k+1}^{\mathrm{true}}$，所以右边必须相等：
+
+$$
+(p_k+\delta p_k)+(v_k+\delta v_k)\Delta t+\tfrac12(a_W+\delta a_W)\Delta t^2
+=p_k+v_k\Delta t+\tfrac12 a_W\Delta t^2+\delta p_{k+1}.
+$$
+
+两边减去名义位置 $p_{k+1}$，得到精确关系
+
+$$
+\delta p_{k+1}
+=\delta p_k+\delta v_k\Delta t+\tfrac12\delta a_W\Delta t^2.
+$$
+
+前两项分别是当前的位置误差，以及这一步里速度误差造成的位移。第三项含 $\Delta t^2$，比 $\delta v_k\Delta t$ 高一阶。$\delta a_W$ 本身又依赖 $\delta\theta$、$\delta b_a$ 和 $\delta g$，所以完整的一阶模型里还会出现 $F_{p\theta}$、$F_{pb_a}$、$F_{pg}$。
+
+源码只保留到 $\Delta t$ 的一阶项，丢掉 $\tfrac12\delta a_W\Delta t^2$：
+
+$$
+\delta p_{k+1}
+\approx\delta p_k+\delta v_k\Delta t.
+$$
+
+误差状态转移满足
+
+$$
+\delta p_{k+1}
+\approx F_{pp}\,\delta p_k+F_{pv}\,\delta v_k,
+$$
+
+与上式逐项对比，得到
+
+$$
+F_{pp}=I,\qquad
 F_{pv}=I\Delta t.
 $$
 
-源码为 `F_x.block<3, 3>(3, 7) = Eye3d * dt`。位置对姿态、零偏的更高阶项没有写入 $F_x$。
+$F_x$ 一开始被设成单位阵，所以 $F_{pp}=I$ 不用再写。源码只补上位置对速度的块：
+
+```cpp
+F_x.setIdentity();
+F_x.block<3, 3>(3, 7) = Eye3d * dt;
+```
+
+位置对姿态的更高阶项在源码里是注释掉的：
+
+```cpp
+// F_x.block<3,3>(3,0)  = R_imu * off_vel_skew * dt;
+```
+
+因此位置误差在这一步只从速度误差传入。姿态、零偏和重力对位置的影响，要先通过下一小节进入速度，再在后续 IMU 步里由 $F_{pv}$ 传到位置。
+
+直观上可以记成两点：当前速度估大了，这一步就会多走 $\delta v_k\Delta t$；加速度误差要再乘一次 $\Delta t$ 才变成位移，源码把这项留在速度雅可比里，没有直接写进位置块。
 
 #### 速度对姿态、加速度零偏和重力
 
