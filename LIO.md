@@ -1215,7 +1215,67 @@ $$
 
 #### 法向作为最小特征向量的一阶扰动
 
-有了 $\delta S$ 之后，就可以把点的位置误差传到法向 $n$ 上。$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。法向是最小特征值对应的向量：$n=u_{\min}$，$\lambda_{\min}=\lambda_1$。对称矩阵的一阶特征向量扰动为
+有了 $\delta S$ 之后，就可以把点的位置误差传到法向 $n$ 上。$S$ 对称，记其特征对为 $Su_m=\lambda_m u_m$，并取单位正交特征向量。三个单位特征向量互相垂直，构成一组坐标轴。法向是最小特征值对应的向量：
+
+$$
+S n=\lambda_{\min}n,\qquad
+n=u_{\min},\qquad
+\lambda_{\min}=\lambda_1,\qquad
+\|n\|=1.
+$$
+
+点移动后，$S$ 变成 $S+\delta S$，特征值和特征向量也跟着变：
+
+$$
+(S+\delta S)(n+\delta n)=(\lambda_{\min}+\delta\lambda)(n+\delta n).
+$$
+
+展开得
+
+$$
+Sn+S\,\delta n+(\delta S)\,n+(\delta S)\,\delta n
+=\lambda_{\min}n+\lambda_{\min}\,\delta n+(\delta\lambda)\,n+(\delta\lambda)\,\delta n.
+$$
+
+名义关系 $Sn=\lambda_{\min}n$ 两边抵消。再丢掉二阶小量 $(\delta S)\,\delta n$ 和 $(\delta\lambda)\,\delta n$，得到一阶方程
+
+$$
+S\,\delta n+(\delta S)\,n=\lambda_{\min}\,\delta n+(\delta\lambda)\,n.
+$$
+
+单位法向的长度一阶不变，所以 $\delta n$ 垂直于 $n$，只在另外两个特征方向上转动：
+
+$$
+\delta n=\sum_{m\neq\min}a_m u_m.
+$$
+
+把这个展开代回一阶方程：
+
+$$
+S\sum_{m\neq\min}a_m u_m+(\delta S)\,n
+=\lambda_{\min}\sum_{m\neq\min}a_m u_m+(\delta\lambda)\,n.
+$$
+
+因为 $Su_m=\lambda_m u_m$，上式变成
+
+$$
+\sum_{m\neq\min}a_m\lambda_m u_m+(\delta S)\,n
+=\lambda_{\min}\sum_{m\neq\min}a_m u_m+(\delta\lambda)\,n.
+$$
+
+左乘 $u_k^\top$，其中 $k\neq\min$。特征向量单位正交，所以 $u_k^\top u_m=\delta_{km}$，$u_k^\top n=0$，于是
+
+$$
+a_k\lambda_k+u_k^\top(\delta S)\,n=\lambda_{\min}a_k.
+$$
+
+解出系数
+
+$$
+a_k=\frac{u_k^\top(\delta S)\,n}{\lambda_{\min}-\lambda_k}.
+$$
+
+把下标 $k$ 改回 $m$，就得到对称矩阵的一阶特征向量扰动：
 
 $$
 \delta n
@@ -1223,7 +1283,9 @@ $$
 u_m\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}.
 $$
 
-$\delta n$ 落在另外两个特征方向上，因此一阶上仍与 $n$ 正交，符合单位法向的约束。把前面的 $\delta S$ 代入：
+这个式子可以按零件来读。$\delta S$ 是点移动后点云形状的变化；$u_m^\top(\delta S)\,n$ 是这种变化漏到第 $m$ 个特征方向上的分量；分母 $\lambda_{\min}-\lambda_m$ 衡量法向和那个方向分得开不开。平面越扁，$\lambda_{\min}$ 越小于另外两个特征值，同样的 $\delta S$ 越不容易把法向扳转。求和时去掉 $m=\min$，因为一阶上法向只在另外两个方向里转，长度保持不变。
+
+把前面的 $\delta S$ 代入：
 
 $$
 u_m^\top(\delta S)\,n
