@@ -541,25 +541,183 @@ F_x.block<3, 3>(3, 7) = Eye3d * dt;
 
 #### 速度对姿态、加速度零偏和重力
 
-世界系加速度 $a_W=R_{k+1}f+g$。右乘扰动下
+目标是：把当前速度误差 $\delta v_k$，以及姿态误差 $\delta\theta$、加速度零偏误差 $\delta b_a$、重力误差 $\delta g$，推进成下一步速度误差 $\delta v_{k+1}$，从而得到 $F_{vv}$、$F_{v\theta}$、$F_{vb_a}$ 与 $F_{vg}$。速度、零偏和重力按加法定义误差，姿态仍用右乘扰动：
+
+$$
+v=v_{\mathrm{nom}}+\delta v,\qquad
+b_a=b_{a,\mathrm{nom}}+\delta b_a,\qquad
+g=g_{\mathrm{nom}}+\delta g,\qquad
+R=R_{\mathrm{nom}}\operatorname{Exp}(\delta\theta).
+$$
+
+名义比力和世界系加速度按第 4.2 节计算：
+
+$$
+f=f_m-b_a,\qquad
+a_W=R_{k+1}f+g,\qquad
+v_{k+1}=v_k+a_W\Delta t.
+$$
+
+源码先执行 `R_imu = R_imu * Exp_f`，再用更新后的姿态计算 `acc_imu = R_imu * acc_avr + gravity`，最后 `vel_imu = vel_imu + acc_imu * dt`。
+
+当前时刻把真实量写成名义量加误差。加速度计读数仍是同一个 $f_m$，所以
+
+$$
+v_k^{\mathrm{true}}=v_k+\delta v_k,\qquad
+b_a^{\mathrm{true}}=b_a+\delta b_a,\qquad
+f^{\mathrm{true}}=f_m-b_a^{\mathrm{true}}=f-\delta b_a,
+$$
+
+$$
+g^{\mathrm{true}}=g+\delta g,\qquad
+R_{k+1}^{\mathrm{true}}=R_{k+1}\operatorname{Exp}(\delta\theta_{k+1}).
+$$
+
+真实世界系加速度是
+
+$$
+a_W^{\mathrm{true}}=R_{k+1}^{\mathrm{true}}f^{\mathrm{true}}+g^{\mathrm{true}}.
+$$
+
+$k+1$ 时刻的真实速度可以用两条路径分别写出来。后面要把这两条路径的结果对齐，**两边相等是关键一步**：它把“真实状态怎么积分”和“名义状态加误差怎么表示同一速度”接在一起，才能解出 $\delta v_{k+1}$。
+
+**路径一：从真实状态积分。** 用当前真实速度和真实世界系加速度推进：
+
+$$
+v_{k+1}^{\mathrm{true}}=v_k^{\mathrm{true}}+a_W^{\mathrm{true}}\Delta t.
+$$
+
+代入误差定义，得到
+
+$$
+v_{k+1}^{\mathrm{true}}
+=(v_k+\delta v_k)+a_W^{\mathrm{true}}\Delta t.
+$$
+
+**路径二：从名义状态加误差表示。** 先把名义速度积到 $k+1$，再按加法扰动定义下一步误差 $\delta v_{k+1}$：
+
+$$
+v_{k+1}=v_k+a_W\Delta t,\qquad
+v_{k+1}^{\mathrm{true}}=v_{k+1}+\delta v_{k+1}.
+$$
+
+因此
+
+$$
+v_{k+1}^{\mathrm{true}}=v_k+a_W\Delta t+\delta v_{k+1}.
+$$
+
+两条路径描述的是同一个 $v_{k+1}^{\mathrm{true}}$，所以右边必须相等：
+
+$$
+(v_k+\delta v_k)+a_W^{\mathrm{true}}\Delta t
+=v_k+a_W\Delta t+\delta v_{k+1}.
+$$
+
+两边减去名义速度 $v_{k+1}$，得到
+
+$$
+\delta v_{k+1}=\delta v_k+\delta a_W\Delta t,\qquad
+\delta a_W=a_W^{\mathrm{true}}-a_W.
+$$
+
+剩下的工作是把 $\delta a_W$ 展开成 $\delta\theta$、$\delta b_a$ 和 $\delta g$。
+
+先看姿态扰动怎样改变旋转后的比力。小角度时 $\operatorname{Exp}(\delta\theta)\approx I+[\delta\theta]_\times$，因此
+
+$$
+\begin{aligned}
+R\operatorname{Exp}(\delta\theta)f
+&\approx R\bigl(I+[\delta\theta]_\times\bigr)f
+=Rf+R(\delta\theta\times f).
+\end{aligned}
+$$
+
+叉乘反交换：$\delta\theta\times f=-f\times\delta\theta$。又 $[f]_\times y=f\times y$，所以
+
+$$
+\delta\theta\times f=-[f]_\times\delta\theta,
+$$
+
+从而
 
 $$
 R\operatorname{Exp}(\delta\theta)f
-\approx Rf+R(\delta\theta\times f)
-=Rf-R[f]_\times\delta\theta,
+\approx Rf-R[f]_\times\delta\theta.
 $$
 
-其中 $[f]_\times y=f\times y$。又 $f=f_m-b_a$，故 $\delta f=-\delta b_a$。速度更新 $v_{k+1}=v_k+a_W\Delta t$，于是
+这一项的含义是：姿态多转了 $\delta\theta$，机体系里的比力 $f$ 被转到世界系时方向会偏，速度积分就会跟着偏。
+
+再代入 $f^{\mathrm{true}}=f-\delta b_a$ 和 $g^{\mathrm{true}}=g+\delta g$：
+
+$$
+\begin{aligned}
+a_W^{\mathrm{true}}
+&=R_{k+1}\operatorname{Exp}(\delta\theta_{k+1})(f-\delta b_a)+g+\delta g\\
+&\approx R_{k+1}f-R_{k+1}[f]_\times\delta\theta_{k+1}-R_{k+1}\delta b_a+g+\delta g.
+\end{aligned}
+$$
+
+这里丢掉了 $\delta\theta_{k+1}$ 与 $\delta b_a$ 的二阶乘积。名义加速度是 $a_W=R_{k+1}f+g$，所以
+
+$$
+\delta a_W
+\approx
+-R_{k+1}[f]_\times\delta\theta_{k+1}
+-R_{k+1}\delta b_a
++\delta g.
+$$
+
+于是一阶速度误差为
 
 $$
 \delta v_{k+1}
-=\delta v_k
--R[f]_\times\delta\theta\,\Delta t
--R\,\delta b_a\,\Delta t
+\approx
+\delta v_k
+-R_{k+1}[f]_\times\delta\theta_{k+1}\,\Delta t
+-R_{k+1}\,\delta b_a\,\Delta t
 +\delta g\,\Delta t.
 $$
 
-源码使用的是**更新前**的 `R_imu`，即 $R_k$：
+$F_x$ 要把 $k$ 时刻的误差映到 $k+1$ 时刻，因此还要把 $\delta\theta_{k+1}$ 换回 $\delta\theta_k$。前面姿态那一小节已经得到
+
+$$
+\delta\theta_{k+1}
+\approx\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k-\delta b_g\Delta t.
+$$
+
+若把这一式完全代入，速度还会耦合陀螺零偏，并且 $R_{k+1}[f]_\times\operatorname{Exp}(-\omega\Delta t)$ 会留下 $\Delta t$ 的高阶项。源码采用更粗的离散近似：协方差在名义姿态更新之前计算，此时 `R_imu` 仍是 $R_k$；同时用当前姿态误差 $\delta\theta_k$ 代替 $\delta\theta_{k+1}$，并忽略速度对 $\delta b_g$ 的耦合。于是实现里实际使用的是
+
+$$
+\delta v_{k+1}
+\approx
+\delta v_k
+-R_k[f]_\times\delta\theta_k\,\Delta t
+-R_k\,\delta b_a\,\Delta t
++\delta g\,\Delta t.
+$$
+
+误差状态转移满足
+
+$$
+\delta v_{k+1}
+\approx
+F_{vv}\,\delta v_k
++F_{v\theta}\,\delta\theta_k
++F_{vb_a}\,\delta b_a
++F_{vg}\,\delta g,
+$$
+
+与上式逐项对比，得到
+
+$$
+F_{vv}=I,\qquad
+F_{v\theta}=-R_k[f]_\times\Delta t,\qquad
+F_{vb_a}=-R_k\Delta t,\qquad
+F_{vg}=I\Delta t.
+$$
+
+$F_x$ 一开始被设成单位阵，所以 $F_{vv}=I$ 不用再写。源码填写的是其余三块，并且用的是更新前的 `R_imu`：
 
 ```cpp
 F_x.block<3, 3>(7, 0) = -R_imu * acc_avr_skew * dt;
@@ -567,15 +725,9 @@ if (ba_bg_est_en) F_x.block<3, 3>(7, 13) = -R_imu * dt;
 if (gravity_est_en) F_x.block<3, 3>(7, 16) = Eye3d * dt;
 ```
 
-对应
+`acc_avr_skew` 就是 $[f]_\times$。名义积分用的是 $R_{k+1}$，雅可比用的是 $R_k$，这是实现里的离散近似。关闭 `ba_bg_est_en` 时 $F_{vb_a}$ 保持为零；关闭 `gravity_est_en` 时 $F_{vg}$ 保持为零。速度对陀螺零偏的块没有写入 $F_x$。
 
-$$
-F_{v\theta}=-R_k[f]_\times\Delta t,\qquad
-F_{vb_a}=-R_k\Delta t,\qquad
-F_{vg}=I\Delta t.
-$$
-
-名义积分用的是 $R_{k+1}$，雅可比用的是 $R_k$，这是实现里的离散近似。关闭对应估计开关时，$F_{vb_a}$ 或 $F_{vg}$ 保持为零，零偏或重力不再被 IMU 模型推动。
+直观上可以记成三点：姿态误差会把比力转偏，所以速度要乘 $-R[f]_\times\Delta t$；加速度零偏估大了，名义比力就估小了，世界系加速度少了 $R\delta b_a$，所以也是负号；重力误差直接加在世界系加速度上，所以是 $+I\Delta t$。
 
 零偏和重力自身按随机游走处理，$F_x$ 对角线上保持 1。逆曝光 $\tau$ 也不随 IMU 改变，$F_{\tau\tau}=1$。
 
