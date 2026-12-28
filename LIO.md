@@ -233,21 +233,184 @@ $$
 
 #### 姿态对姿态和陀螺零偏
 
-名义更新为 $R_{k+1}=R_k\operatorname{Exp}(\omega\Delta t)$。若当前姿态误差为 $\delta\theta_k$，零偏误差为 $\delta b_g$，则真实角速度是 $\omega-\delta b_g$。利用
+目标是：在右乘扰动下，把当前姿态误差 $\delta\theta_k$ 和陀螺零偏误差 $\delta b_g$ 推进成下一步姿态误差 $\delta\theta_{k+1}$，从而得到 $F_{\theta\theta}$ 与 $F_{\theta b_g}$。
+
+本仓库约定真实姿态等于名义姿态右乘小旋转：
+
+$$
+R=R_{\mathrm{nom}}\operatorname{Exp}(\delta\theta).
+$$
+
+`StatesGroup::operator+=` 也按此更新姿态。$\operatorname{Exp}(\phi)$ 是 Rodrigues 公式，把旋转向量 $\phi$ 变成旋转矩阵；小角度时
+
+$$
+\operatorname{Exp}(\phi)\approx I+[\phi]_\times.
+$$
+
+名义姿态按 IMU 积分更新：
+
+$$
+R_{k+1}=R_k\operatorname{Exp}(\omega\Delta t),\qquad
+\omega=\omega_m-b_g.
+$$
+
+这里 $\omega$ 是名义角速度：测量值减去当前估计的陀螺零偏。源码对应 `angvel_avr -= state_inout.bias_g`，再执行 `R_imu = R_imu * Exp_f`。
+
+当前时刻把真实量写成名义量加误差：
+
+$$
+R_k^{\mathrm{true}}=R_k\operatorname{Exp}(\delta\theta_k),\qquad
+b_g^{\mathrm{true}}=b_g+\delta b_g.
+$$
+
+陀螺测量仍是同一个 $\omega_m$，所以真实角速度是
+
+$$
+\omega^{\mathrm{true}}=\omega_m-b_g^{\mathrm{true}}=\omega-\delta b_g.
+$$
+
+$k+1$ 时刻的真实姿态可以用两条路径分别写出来。后面要把这两条路径的结果对齐，**两边相等是关键一步**：它把“真实状态怎么积分”和“名义状态加误差怎么表示同一姿态”接在一起，才能解出 $\delta\theta_{k+1}$。
+
+**路径一：从真实状态积分。** 用当前真实姿态和真实角速度推进：
+
+$$
+R_{k+1}^{\mathrm{true}}
+=R_k^{\mathrm{true}}\operatorname{Exp}(\omega^{\mathrm{true}}\Delta t).
+$$
+
+代入 $R_k^{\mathrm{true}}=R_k\operatorname{Exp}(\delta\theta_k)$ 和 $\omega^{\mathrm{true}}=\omega-\delta b_g$，得到
+
+$$
+R_{k+1}^{\mathrm{true}}
+=R_k\operatorname{Exp}(\delta\theta_k)\operatorname{Exp}\bigl((\omega-\delta b_g)\Delta t\bigr).
+$$
+
+**路径二：从名义状态加误差表示。** 先把名义姿态积到 $k+1$，再按右乘扰动定义下一步误差 $\delta\theta_{k+1}$：
+
+$$
+R_{k+1}=R_k\operatorname{Exp}(\omega\Delta t),\qquad
+R_{k+1}^{\mathrm{true}}=R_{k+1}\operatorname{Exp}(\delta\theta_{k+1}).
+$$
+
+因此
+
+$$
+R_{k+1}^{\mathrm{true}}
+=R_k\operatorname{Exp}(\omega\Delta t)\operatorname{Exp}(\delta\theta_{k+1}).
+$$
+
+两条路径描述的是同一个 $R_{k+1}^{\mathrm{true}}$，所以右边必须相等：
+
+$$
+R_k\operatorname{Exp}(\delta\theta_k)\operatorname{Exp}\bigl((\omega-\delta b_g)\Delta t\bigr)
+=R_k\operatorname{Exp}(\omega\Delta t)\operatorname{Exp}(\delta\theta_{k+1}).
+$$
+
+左乘 $R_k^\top$ 只消去公共的名义姿态，得到
+
+$$
+\operatorname{Exp}(\delta\theta_k)\operatorname{Exp}\bigl((\omega-\delta b_g)\Delta t\bigr)
+=\operatorname{Exp}(\omega\Delta t)\operatorname{Exp}(\delta\theta_{k+1}).
+$$
+
+再左乘 $\operatorname{Exp}(-\omega\Delta t)$：
+
+$$
+\operatorname{Exp}(\delta\theta_{k+1})
+=\operatorname{Exp}(-\omega\Delta t)\,
+\operatorname{Exp}(\delta\theta_k)\,
+\operatorname{Exp}\bigl((\omega-\delta b_g)\Delta t\bigr).
+$$
+
+后面的化简都从这一式出发。
+
+SO(3) 上有共轭恒等式：把旋转轴用 $R$ 转过去，等价于先转再旋、再转回来，
+
+$$
+R\operatorname{Exp}(v)R^\top=\operatorname{Exp}(Rv).
+$$
+
+取 $R=\operatorname{Exp}(\omega\Delta t)$，就得到
 
 $$
 \operatorname{Exp}(\omega\Delta t)\,\operatorname{Exp}(\delta\phi)
-=\operatorname{Exp}\bigl(\operatorname{Exp}(\omega\Delta t)\,\delta\phi\bigr)\operatorname{Exp}(\omega\Delta t)
+=\operatorname{Exp}\bigl(\operatorname{Exp}(\omega\Delta t)\,\delta\phi\bigr)\operatorname{Exp}(\omega\Delta t).
 $$
 
-的一阶形式，并把右端误差重新放到更新后的名义姿态上，得到
+它表示：一个小旋转如果先作用、再被 $\operatorname{Exp}(\omega\Delta t)$ 带着转，等价于先做名义增量，再在新坐标系里做一个被转过的小旋转。把该恒等式反过来用，就能把当前误差 $\delta\theta_k$ 穿过名义增量：
+
+$$
+\operatorname{Exp}(\delta\theta_k)\operatorname{Exp}(\omega\Delta t)
+=\operatorname{Exp}(\omega\Delta t)\,
+\operatorname{Exp}\bigl(\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k\bigr).
+$$
+
+也就是说，更新前的右乘误差 $\delta\theta_k$，到了更新后的名义姿态上，会变成
+
+$$
+\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k.
+$$
+
+这就是 $F_{\theta\theta}=\operatorname{Exp}(-\omega\Delta t)$ 的几何来源：右乘误差定义在机体系里，机体系自己转了 $\omega\Delta t$，误差向量就要用逆旋转搬到新机体系。
+
+真实增量里还有零偏误差。$\Delta t$ 很小时，用一阶近似
+
+$$
+\operatorname{Exp}\bigl((\omega-\delta b_g)\Delta t\bigr)
+\approx\operatorname{Exp}(\omega\Delta t)\,\operatorname{Exp}(-\delta b_g\Delta t).
+$$
+
+更精确的写法会乘右雅可比 $J_r(\omega\Delta t)$，即 $\operatorname{Exp}(-J_r(\omega\Delta t)\delta b_g\Delta t)$。源码取 $J_r\approx I$，所以后面得到 $F_{\theta b_g}=-I\Delta t$。
+
+把这个近似代回前面的 $\operatorname{Exp}(\delta\theta_{k+1})$：
+
+$$
+\operatorname{Exp}(\delta\theta_{k+1})
+\approx\operatorname{Exp}(-\omega\Delta t)\,
+\operatorname{Exp}(\delta\theta_k)\,
+\operatorname{Exp}(\omega\Delta t)\,
+\operatorname{Exp}(-\delta b_g\Delta t).
+$$
+
+中间三项正是共轭：
+
+$$
+\operatorname{Exp}(-\omega\Delta t)\,
+\operatorname{Exp}(\delta\theta_k)\,
+\operatorname{Exp}(\omega\Delta t)
+=\operatorname{Exp}\bigl(\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k\bigr).
+$$
+
+于是
+
+$$
+\operatorname{Exp}(\delta\theta_{k+1})
+\approx
+\operatorname{Exp}\bigl(\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k\bigr)
+\operatorname{Exp}(-\delta b_g\Delta t).
+$$
+
+$\delta\theta_k$ 和 $\delta b_g\Delta t$ 都是小量，两个小旋转的乘积一阶上等于旋转向量相加：
+
+$$
+\operatorname{Exp}(a)\operatorname{Exp}(b)\approx\operatorname{Exp}(a+b).
+$$
+
+因此
 
 $$
 \delta\theta_{k+1}
 \approx\operatorname{Exp}(-\omega\Delta t)\,\delta\theta_k-\delta b_g\Delta t.
 $$
 
-因此
+误差状态转移满足
+
+$$
+\delta\theta_{k+1}
+\approx F_{\theta\theta}\,\delta\theta_k+F_{\theta b_g}\,\delta b_g,
+$$
+
+与上式逐项对比，得到
 
 $$
 F_{\theta\theta}=\operatorname{Exp}(-\omega\Delta t),\qquad
@@ -261,7 +424,9 @@ F_x.block<3, 3>(0, 0) = Exp(angvel_avr, -dt);
 if (ba_bg_est_en) F_x.block<3, 3>(0, 10) = -Eye3d * dt;
 ```
 
-关闭 `ba_bg_est_en` 时，姿态不再耦合零偏。
+`Exp(angvel_avr, -dt)` 计算的是 $\operatorname{Exp}(-\omega\Delta t)$。关闭 `ba_bg_est_en` 时，零偏不进入状态估计，姿态块不再耦合 $\delta b_g$。
+
+直观上可以记成两点：当前姿态误差会跟着机体一起转，所以要乘 $\operatorname{Exp}(-\omega\Delta t)$；陀螺零偏估大了，名义角速度就估小了，积分出来的姿态会少转 $\delta b_g\Delta t$，所以是负号。
 
 #### 位置对速度
 
