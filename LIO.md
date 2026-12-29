@@ -27,6 +27,12 @@
   - [5.5 点面匹配](#55-点面匹配)
   - [5.6 点面残差对位姿的雅可比](#56-点面残差对位姿的雅可比)
 - [6. 迭代误差状态卡尔曼更新](#6-迭代误差状态卡尔曼更新)
+  - [6.1 输入、先验与每轮流程](#61-输入先验与每轮流程)
+  - [6.2 匹配方差与求解权重](#62-匹配方差与求解权重)
+  - [6.3 残差、雅可比与负号](#63-残差雅可比与负号)
+  - [6.4 带先验的高斯牛顿步](#64-带先验的高斯牛顿步)
+  - [6.5 源码对应与 19 维间接修正](#65-源码对应与-19-维间接修正)
+  - [6.6 收敛、重匹配与协方差更新](#66-收敛重匹配与协方差更新)
 - [7. 地图写回与发布](#7-地图写回与发布)
 - [8. 参数对照](#8-参数对照)
 - [9. ONLY_LO](#9-only_lo)
@@ -1603,16 +1609,90 @@ Hsub.row(i) << VEC_FROM_ARRAY(A), ptpl_list_[i].normal_[0], ptpl_list_[i].normal
 
 ## 6. 迭代误差状态卡尔曼更新
 
-激光更新把 IMU 预测当作固定先验 $x^-$，协方差为预测后的 $P$。第 $j$ 次迭代在当前状态 $x_j$ 处线性化点面残差。把有效残差叠成向量 $r$，雅可比叠成 $H$，权重矩阵 $W=\operatorname{diag}(w_i)$。
+激光更新把 IMU 预测当作固定先验 $x^-$，协方差为预测后的 $P$。`StateEstimation()` 在当前状态处反复线性化点面残差，迭代修正 19 维名义状态。协方差等到迭代结束才改一次。实现见 [voxel_map.cpp](FAST-LIVO2-main/src/voxel_map.cpp) 中的 `VoxelMapManager::StateEstimation()`。
 
-**筛选用的方差与求解用的权重不同。** 计算 `R_inv` 时，用固定先验位姿 $R^-,p^-$ 重新计算
+### 6.1 输入、先验与每轮流程
+
+`processImu()` 把状态预测到本段目标时刻后，复制出两份：
+
+- `state_propagat`：本轮固定先验 $x^-$，迭代中保持不变。
+- `voxelmap_manager->state_`：激光模块内部状态，从同一份预测出发。迭代在这份副本上进行。
+
+`StateEstimation()` 的输入是预测状态、预测协方差 $P$、降采样点，以及已经建好的体素平面地图。输出是修正后的位姿、速度、零偏、重力，以及后验协方差。`handleLIO()` 随后把这份后验写回 `_state`。
+
+状态仍是第 2 节的 19 维：
+
+$$
+\delta x=(\delta\theta,\ \delta p,\ \delta\tau,\ \delta v,\ \delta b_g,\ \delta b_a,\ \delta g).
+$$
+
+点面残差只直接观测姿态和位置，所以后面的 $H$ 只有前六列非零。速度、零偏和重力靠 $P$ 里的交叉协方差被间接拉动。
+
+Avia 示例里 `max_iterations: 5`。第 $j$ 轮大致做五件事：
+
+1. 用当前位姿把降采样点变到世界系，重算每个点的 `pv.var`。
+2. 调用 `BuildResidualListOMP()` 重新匹配，得到本轮 `ptpl_list_`。
+3. 在当前状态 $x_j$ 处线性化残差，组装 $r$、$H$ 和 $W=\operatorname{diag}(w_i)$。
+4. 解一次带先验的高斯牛顿步，得到 $\delta x_j$，再用 $x_{j+1}=x_j\boxplus\delta x_j$ 更新名义状态。
+5. 检查旋转、平移增量；满足停止条件时才更新 $P$。
+
+第 1 轮开始时，当前状态就是先验 $x_0=x^-$，因此 $e_0=x^-\boxminus x_0=0$。之后状态离开先验，先验回拉项才会重新起作用。
+
+### 6.2 匹配方差与求解权重
+
+筛选用的方差与求解用的权重走两条不同的计算路径。
+
+#### 匹配门限使用当前迭代的 `pv.var`
+
+每轮开头，实现用当前姿态和当前协方差填写世界系点协方差：
+
+```cpp
+M3D rot_var = state_.cov.block<3, 3>(0, 0);
+M3D t_var = state_.cov.block<3, 3>(3, 3);
+...
+cov = state_.rot_end * cov * state_.rot_end.transpose()
+    + (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
+pv.var = cov;
+```
+
+这里的 `pv.var` 就是 $\Sigma_W$，包含三项：雷达测量噪声转到世界系、姿态不确定性经杠杆臂 $[q_I]_\times$ 放大、以及位置不确定性。第 5.5 节的匹配门限使用
+
+$$
+\sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n,\qquad
+|r_L|<\texttt{sigma\_num}\cdot\sigma_r.
+$$
+
+位姿越不确定，门限越宽，更多点能进入 `ptpl_list_`。这一步回答的是：按当前位姿和当前不确定性，这个点是否仍像落在这块平面上。
+
+#### 求解权重固定在先验位姿，点噪声只留测量项
+
+进入滤波后，权重不再读取当前迭代的 `pv.var`。计算 `R_inv` 时，用固定先验位姿 $R^-,p^-$ 重新计算查询点：
 
 $$
 q_W^-=R^-q_I+p^-,\qquad
-J_{nc}^-=\begin{bmatrix}(q_W^--c)^\top & -n^\top\end{bmatrix},
+J_{nc}^-=\begin{bmatrix}(q_W^--c)^\top & -n^\top\end{bmatrix}.
 $$
 
-此时 `sigma_l` 仍是 $\sigma_{\mathrm{plane}}^2=J_{nc}^-\Sigma_{\mathrm{plane}}(J_{nc}^-)^\top$。点噪声只保留旋转到世界系的测量部分
+源码对应为：
+
+```cpp
+V3D point_world = state_propagat.rot_end * point_this + state_propagat.pos_end;
+J_nq.block<1, 3>(0, 0) = point_world - ptpl_list_[i].center_;
+J_nq.block<1, 3>(0, 3) = -ptpl_list_[i].normal_;
+...
+var = state_propagat.rot_end * extR_ * ptpl_list_[i].body_cov_
+    * (state_propagat.rot_end * extR_).transpose();
+double sigma_l = J_nq * ptpl_list_[i].plane_var_ * J_nq.transpose();
+R_inv(i) = 1.0 / (0.001 + sigma_l + ptpl_list_[i].normal_.transpose() * var * ptpl_list_[i].normal_);
+```
+
+此时 `sigma_l` 仍是
+
+$$
+\sigma_{\mathrm{plane}}^2=J_{nc}^-\Sigma_{\mathrm{plane}}(J_{nc}^-)^\top.
+$$
+
+点噪声只保留旋转到世界系的测量部分：
 
 $$
 \Sigma_m=(R^-R_{IL})\Sigma_L(R^-R_{IL})^\top.
@@ -1624,11 +1704,42 @@ $$
 w_i=\frac1{0.001+\sigma_{\mathrm{plane}}^2+n^\top\Sigma_m n}.
 $$
 
-位姿先验的不确定性通过滤波器的 $P$ 参与求解。匹配门限里的 $n^\top\Sigma_W n$ 使用当前迭代的 `pv.var`，其中含有姿态和位置协方差。
+这套权重有三层含义：
 
-源码把负号放进测量向量：`meas_vec(i) = -ptpl_list_[i].dis_to_plane_`。因此后面的 $H^\top W(-r)$ 等价于把残差推向零。
+1. 查询点固定在先验位姿。先验在整轮迭代中不变，因此 $\sigma_{\mathrm{plane}}^2$ 也不跟着当前位姿漂移。
+2. $\Sigma_m$ 只含雷达协方差转到世界系后的测量部分。位姿先验的不确定性通过滤波器的 $P$ 参与求解；若再写入 $W$，同一份不确定性会被计入两次。
+3. 分母中的 `0.001` 是数值地板，避免方差过小、权重过大。
 
-迭代误差状态卡尔曼滤波可看成带先验的高斯牛顿步。令
+因此，匹配门限使用当前迭代的 `pv.var`，其中含有姿态和位置协方差；滤波权重则衡量这块平面和这次激光测量本身有多可信。
+
+### 6.3 残差、雅可比与负号
+
+第 5.6 节已经给出单个点面约束。当前迭代位姿下
+
+$$
+r_i=n_i^\top q_{W,i}+d_i,\qquad
+H_i=\begin{bmatrix}([q_I]_\times R^\top n_i)^\top & n_i^\top\end{bmatrix}.
+$$
+
+`Hsub` 是 $N_{\mathrm{eff}}\times6$ 矩阵。雅可比使用当前迭代姿态 `state_.rot_end`，因为线性化点是 $x_j$。把有效残差叠成向量 $r$，雅可比叠成 $H$。
+
+源码把负号放进测量向量：
+
+```cpp
+meas_vec(i) = -ptpl_list_[i].dis_to_plane_;
+```
+
+后面实际计算的是 $H^\top W(-r)$。残差为正，表示点位于法向一侧；这一项会把状态推向残差减小的方向。下文公式中的 $-H^\top Wr$ 与代码中的 `HTz` 是同一件事。
+
+### 6.4 带先验的高斯牛顿步
+
+迭代误差状态卡尔曼滤波可看成带先验的高斯牛顿步，目标是同时压低先验偏差和点面残差：
+
+$$
+\|x\boxminus x^-\|_{P^{-1}}^2+\|r(x)\|_W^2.
+$$
+
+第一项把状态拉回 IMU 先验，第二项把点面残差压小。在 $x_j$ 处线性化后，令
 
 $$
 M=(H^\top WH+P^{-1})^{-1},\qquad
@@ -1645,15 +1756,69 @@ x_{j+1}&=x_j\boxplus\delta x_j.
 \end{aligned}
 $$
 
-第一项减小当前残差，第二项在反复线性化时保留原先验的约束。源码对应关系是：
+两项分工如下。
 
+- **测量修正** $-MH^\top Wr$。$H^\top WH$ 是点面约束提供的信息，$P^{-1}$ 是先验信息。两者相加再求逆，得到后验协方差形状 $M$。残差越大、权重越高，这一项越大。
+- **先验回拉** $(I-G)e_j$。$e_j$ 表示先验相对当前迭代点还差多少。$G$ 表示测量已经解释了多少状态变化：测量信息越强，$G$ 越接近在可观测方向上的投影，先验被保留得越少。反复线性化时，这一项继续保留原先验的约束。
+
+$e_j$ 的实现是 `vec = state_propagat - state_`。`StatesGroup::operator-` 对旋转使用 $\operatorname{Log}(R_j^\top R^-)$，其余分量直接相减。这与右乘更新 $R\leftarrow R\operatorname{Exp}(\delta\theta)$ 配套。
+
+### 6.5 源码对应与 19 维间接修正
+
+核心更新代码是：
+
+```cpp
+auto &&HTz = Hsub_T_R_inv * meas_vec;
+H_T_H.block<6, 6>(0, 0) = Hsub_T_R_inv * Hsub;
+MD(DIM_STATE, DIM_STATE) &&K_1 =
+    (H_T_H.block<DIM_STATE, DIM_STATE>(0, 0) + state_.cov.block<DIM_STATE, DIM_STATE>(0, 0).inverse()).inverse();
+G.block<DIM_STATE, 6>(0, 0) = K_1.block<DIM_STATE, 6>(0, 0) * H_T_H.block<6, 6>(0, 0);
+auto vec = state_propagat - state_;
+solution = K_1.block<DIM_STATE, 6>(0, 0) * HTz
+         + vec.block<DIM_STATE, 1>(0, 0)
+         - G.block<DIM_STATE, 6>(0, 0) * vec.block<6, 1>(0, 0);
+state_ += solution;
+```
+
+对应关系是：
+
+- `Hsub_T_R_inv` 即 $H_{\mathrm{sub}}^\top W$，形状为 $6\times N_{\mathrm{eff}}$。
+- `HTz` 即 $H^\top W(-r)$，长度为 6。
 - `K_1` 即 $M$。实现先算 $H^\top WH+P^{-1}$ 再求逆。
 - `H_T_H` 只在左上 $6\times6$ 填入 $H_{\mathrm{sub}}^\top W H_{\mathrm{sub}}$，其余观测块为零。
 - `G.block<19,6>(0,0) = K_1.block<19,6>(0,0) * H_T_H.block<6,6>(0,0)`。
 - `vec = state_propagat - state_` 即 $e_j$。
 - `solution = K_1.block<19,6> * HTz + vec - G.block<19,6> * vec.block<6>`。
 
-虽然 `Hsub` 只有六列，$M$ 中的交叉项仍能让速度、零偏和重力得到修正。求逆矩阵的维度是 19，与点数无关。
+把 `solution` 拆开，就是
+
+$$
+\delta x_j
+=
+M_{:,0:6}\,H^\top W(-r)
++
+e_j-G_{:,0:6}\,e_{j,0:6}.
+$$
+
+因为 $H$ 只有前六列，$H^\top WH$ 只填左上 $6\times6$，$G$ 也只填前六列。先验差 `vec` 仍是完整 19 维：速度、零偏、重力如果已经偏离先验，回拉项会把它们拉回去。
+
+虽然 `Hsub` 只有六列，$M$ 中的交叉项仍能让速度、零偏和重力得到修正。点面距离 $r=n^\top(Rq_I+p)+d$ 对速度、零偏、重力和曝光的直接导数为零。实现求的是完整 $19\times19$ 矩阵的逆：
+
+$$
+M=\left(
+\begin{bmatrix}
+H_{\mathrm{sub}}^\top W H_{\mathrm{sub}} & 0 \\
+0 & 0
+\end{bmatrix}
++P^{-1}
+\right)^{-1}.
+$$
+
+IMU 传播后，$P$ 通常已有姿态–速度、速度–位置、零偏–姿态等交叉项。点面约束一旦修正了 $\delta\theta,\delta p$，交叉协方差会把修正传到 $\delta v,\delta b_g,\delta b_a,\delta g$。
+
+计算量也因此和点数解耦：先把 $N_{\mathrm{eff}}$ 个标量约束压成 $6\times6$ 信息块，再对固定的 19 维矩阵求逆。求逆矩阵的维度是 19，与点数无关。
+
+### 6.6 收敛、重匹配与协方差更新
 
 当旋转增量小于约 $0.01^\circ$ 且平移增量小于 $0.015\,\mathrm{cm}$ 时，本轮记为收敛：
 
@@ -1661,13 +1826,39 @@ $$
 if ((rot_add.norm() * 57.3 < 0.01) && (t_add.norm() * 100 < 0.015)) { flg_EKF_converged = true; }
 ```
 
-`rematch_num` 在收敛时加一；若一直未收敛，倒数第二轮也会推进一次计数。`rematch_num >= 2` 或达到最大迭代次数时停止。停止时才更新协方差
+`rot_add.norm() * 57.3` 把弧度转成度，`t_add.norm() * 100` 把米转成厘米，因此平移阈值是 $0.015\,\mathrm{cm}=0.15\,\mathrm{mm}$。
+
+`rematch_num` 从 0 开始。本轮收敛，或者“尚未重匹配且已经到达倒数第二轮”时，计数加一：
+
+```cpp
+if (flg_EKF_converged || ((rematch_num == 0) && (iterCount == (config_setting_.max_iterations_ - 2)))) { rematch_num++; }
+```
+
+停止条件是 `rematch_num >= 2`，或已经到达最大迭代次数的最后一轮。常见路径是：
+
+1. 位姿增量足够小，记一次收敛，`rematch_num` 变为 1，本轮先不退出。
+2. 下一轮用新位姿重新匹配并再更新一次。位姿变化后，最近平面也可能改变。
+3. 再次收敛后 `rematch_num` 变为 2，停止。
+
+若一直未收敛，倒数第二轮也会把 `rematch_num` 推到 1，最后一轮强制结束。这样至少会用更新后的位姿再关联一次平面。
+
+停止时才更新协方差：
 
 $$
 P^+=(I-G)P.
 $$
 
-同一批点面约束只在停止时更新一次协方差。迭代过程中 $P$ 保持为预测协方差，只更新名义状态。
+对应代码是
+
+```cpp
+state_.cov.block<DIM_STATE, DIM_STATE>(0, 0) =
+    (I_STATE.block<DIM_STATE, DIM_STATE>(0, 0) - G.block<DIM_STATE, DIM_STATE>(0, 0))
+    * state_.cov.block<DIM_STATE, DIM_STATE>(0, 0);
+```
+
+同一批点面约束只在停止时更新一次协方差。迭代过程中 $P$ 保持为预测协方差，每轮都用同一个 $P^{-1}$ 做先验约束，只更新名义状态。若每轮都按同一批观测收缩一次 $P$，同一观测会被重复计入，后验会过于自信。
+
+第 6 节改的是状态。地图写回要等 `StateEstimation()` 返回、后验位姿确定之后，才在第 7 节进行。
 
 ## 7. 地图写回与发布
 
