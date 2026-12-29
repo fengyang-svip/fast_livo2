@@ -1351,7 +1351,42 @@ $$
 
 这个式子可以按零件来读。$\delta S$ 是点移动后点云形状的变化；$u_m^\top(\delta S)\,n$ 是这种变化漏到第 $m$ 个特征方向上的分量；分母 $\lambda_{\min}-\lambda_m$ 衡量法向和那个方向分得开不开。平面越扁，$\lambda_{\min}$ 越小于另外两个特征值，同样的 $\delta S$ 越不容易把法向扳转。求和时去掉 $m=\min$，因为一阶上法向只在另外两个方向里转，长度保持不变。
 
-把前面的 $\delta S$ 代入：
+上式里的 $\delta n$ 还含有 $\delta S$。要把法向变化写成对点位置 $\delta q_j$ 的线性映射，先把前面求出的
+
+$$
+\delta S=\frac{1}{N}\bigl(\delta q_j\,v_j^\top+v_j\,\delta q_j^\top\bigr)
+$$
+
+代进投影 $u_m^\top(\delta S)\,n$。左乘 $u_m^\top$、右乘 $n$ 之后，
+
+$$
+\begin{aligned}
+u_m^\top(\delta S)\,n
+&=u_m^\top\Biggl[
+\frac{1}{N}\bigl(\delta q_j\,v_j^\top+v_j\,\delta q_j^\top\bigr)
+\Biggr]n\\
+&=\frac{1}{N}\Bigl[
+u_m^\top(\delta q_j\,v_j^\top)n
++u_m^\top(v_j\,\delta q_j^\top)n
+\Bigr].
+\end{aligned}
+$$
+
+$\delta q_j\,v_j^\top$ 是外积。先让 $v_j^\top$ 作用在 $n$ 上，得到标量 $v_j^\top n$，于是第一项变成两个标量的乘积：
+
+$$
+u_m^\top(\delta q_j\,v_j^\top)n
+=(u_m^\top\delta q_j)(v_j^\top n).
+$$
+
+第二项同理。先让 $\delta q_j^\top$ 作用在 $n$ 上，得到标量 $\delta q_j^\top n$。标量转置不变，所以 $\delta q_j^\top n=n^\top\delta q_j$，于是
+
+$$
+u_m^\top(v_j\,\delta q_j^\top)n
+=(u_m^\top v_j)(n^\top\delta q_j).
+$$
+
+两项合起来就是
 
 $$
 u_m^\top(\delta S)\,n
@@ -1361,14 +1396,43 @@ u_m^\top(\delta S)\,n
 \Bigr].
 $$
 
-于是
+右边仍是两个标量乘积之和，$\delta q_j$ 还夹在内积里。为了把 $\delta q_j$ 单独提出来，把每个乘积改写成“行向量乘 $\delta q_j$”。标量可以交换次序，并且 $u_m^\top v_j=v_j^\top u_m$，所以
 
 $$
-\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}
+\begin{aligned}
+(u_m^\top\delta q_j)(v_j^\top n)
+&=(v_j^\top n)(u_m^\top\delta q_j)
+=v_j^\top(n u_m^\top)\delta q_j,\\
+(u_m^\top v_j)(n^\top\delta q_j)
+&=(v_j^\top u_m)(n^\top\delta q_j)
+=v_j^\top(u_m n^\top)\delta q_j.
+\end{aligned}
+$$
+
+第一行用了 $n u_m^\top\delta q_j=n(u_m^\top\delta q_j)$，再左乘 $v_j^\top$；第二行用了 $u_m n^\top\delta q_j=u_m(n^\top\delta q_j)$。两项相加，
+
+$$
+(u_m^\top\delta q_j)(v_j^\top n)
++(u_m^\top v_j)(n^\top\delta q_j)
+=v_j^\top(u_m n^\top+n u_m^\top)\delta q_j.
+$$
+
+因此
+
+$$
+u_m^\top(\delta S)\,n
+=\frac{v_j^\top(u_m n^\top+n u_m^\top)\delta q_j}{N}.
+$$
+
+再除以分母 $\lambda_{\min}-\lambda_m$，第 $m$ 个特征方向上的系数就变成
+
+$$
+a_m
+=\frac{u_m^\top(\delta S)\,n}{\lambda_{\min}-\lambda_m}
 =\frac{v_j^\top(u_m n^\top+n u_m^\top)\delta q_j}{N(\lambda_{\min}-\lambda_m)}.
 $$
 
-源码中的 `F_m` 就是这个 $1\times3$ 行向量：
+右边已经是一个 $1\times3$ 行向量乘上 $\delta q_j$。源码把这个行向量记为 `F_m`：
 
 $$
 F_m
@@ -1377,13 +1441,52 @@ F_m
 \qquad m\neq\min,
 $$
 
-而最小特征值那一行取 $F_{\min}=0$。把各行叠成 $3\times3$ 矩阵 $F$，再用特征向量矩阵 $U=[u_0\ u_1\ u_2]$ 变回世界坐标：
+于是 $a_m=F_m\,\delta q_j$。$F_m$ 就是第 $m$ 个特征分量对点 $q_j$ 的导数。代码里
+
+```cpp
+(points[i].point_w - plane->center_).transpose()
+```
+
+对应 $v_j^\top$，`plane->points_size_` 对应 $N$，`evalsReal[evalsMin] - evalsReal[m]` 对应 $\lambda_{\min}-\lambda_m$，`evecs.real().col(m)` 和 `evecs.real().col(evalsMin)` 分别对应 $u_m$ 和 $n$。
+
+一阶上法向只在切平面内转动，沿 $n$ 的分量保持为零，所以最小特征值那一行取
 
 $$
+F_{\min}=0_{1\times3}.
+$$
+
+把三行按求解器给出的列顺序叠成 $3\times3$ 矩阵
+
+$$
+F=\begin{bmatrix}F_0\\ F_1\\ F_2\end{bmatrix}.
+$$
+
+$F$ 的第 $m$ 行给出特征坐标下的分量 $a_m$，因此
+
+$$
+\begin{bmatrix}a_0\\ a_1\\ a_2\end{bmatrix}
+=F\,\delta q_j.
+$$
+
+法向扰动是这些分量沿各特征向量的线性组合：
+
+$$
+\delta n
+=\sum_{m=0}^{2}a_m u_m
+=U\begin{bmatrix}a_0\\ a_1\\ a_2\end{bmatrix},
+\qquad
+U=[u_0\ u_1\ u_2].
+$$
+
+代入后得到世界坐标下的雅可比
+
+$$
+\delta n=UF\,\delta q_j,
+\qquad
 \frac{\partial n}{\partial q_j}=UF.
 $$
 
-这对应 `J.block<3, 3>(0, 0) = evecs.real() * F`。`EigenSolver` 给出的列顺序按求解结果排列，代码用 `evalsMin` 记录最小特征值所在的列，再取该列作为法向。
+这对应 `J.block<3, 3>(0, 0) = evecs.real() * F`。`EigenSolver` 给出的列顺序由求解结果决定。代码用 `evalsMin` 记录最小特征值所在的列：该列的 $F$ 行置零，其余两行按上面的公式填写。$U$ 仍用求解器原来的列顺序，所以 $UF$ 会把第 $m$ 个特征分量乘回对应的 $u_m$。
 
 分母 $\lambda_{\min}-\lambda_m$ 说明：平面越“扁”，$\lambda_1$ 越小于 $\lambda_2,\lambda_3$，法向越稳定；若 $\lambda_1$ 接近 $\lambda_2$，同样的点扰动会让法向转得更多，$\partial n/\partial q_j$ 变大。
 
