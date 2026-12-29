@@ -1263,13 +1263,79 @@ $$
 =\lambda_{\min}\sum_{m\neq\min}a_m u_m+(\delta\lambda)\,n.
 $$
 
-左乘 $u_k^\top$，其中 $k\neq\min$。特征向量单位正交，所以 $u_k^\top u_m=\delta_{km}$，$u_k^\top n=0$，于是
+上式仍是三维向量方程，里面同时含有两个切向系数 $a_m$ 和特征值扰动 $\delta\lambda$。为了单独抽出某一个系数，把它投影到对应的特征方向上。取 $k\neq\min$，左乘 $u_k^\top$：
+
+$$
+u_k^\top\Biggl(
+\sum_{m\neq\min}a_m\lambda_m u_m+(\delta S)\,n
+\Biggr)
+=
+u_k^\top\Biggl(
+\lambda_{\min}\sum_{m\neq\min}a_m u_m+(\delta\lambda)\,n
+\Biggr).
+$$
+
+$u_k^\top$ 是行向量，可以分配进求和。$a_m$、$\lambda_m$ 和 $\lambda_{\min}$ 都是标量，提到内积外面：
+
+$$
+\sum_{m\neq\min}a_m\lambda_m\,(u_k^\top u_m)
++u_k^\top(\delta S)\,n
+=
+\lambda_{\min}\sum_{m\neq\min}a_m\,(u_k^\top u_m)
++(\delta\lambda)\,(u_k^\top n).
+$$
+
+三个特征向量取成单位正交，内积就是 Kronecker 符号：
+
+$$
+u_k^\top u_m=\delta_{km}
+=\begin{cases}
+1,&k=m,\\
+0,&k\neq m.
+\end{cases}
+$$
+
+求和里 $m$ 跑遍除 $\min$ 以外的两个方向。当 $m=k$ 时内积为 $1$，当 $m\neq k$ 时内积为 $0$，因此左边第一项只剩下 $a_k\lambda_k$，右边第一项只剩下 $\lambda_{\min}a_k$：
+
+$$
+\sum_{m\neq\min}a_m\lambda_m\,(u_k^\top u_m)=a_k\lambda_k,
+\qquad
+\sum_{m\neq\min}a_m\,(u_k^\top u_m)=a_k.
+$$
+
+法向就是最小特征向量，$n=u_{\min}$。又因为 $k\neq\min$，所以 $u_k$ 与 $n$ 正交：
+
+$$
+u_k^\top n=0.
+$$
+
+于是右边的特征值扰动项整项消失：
+
+$$
+(\delta\lambda)\,(u_k^\top n)=0.
+$$
+
+把这些结果代回去，得到只含 $a_k$ 的标量方程
 
 $$
 a_k\lambda_k+u_k^\top(\delta S)\,n=\lambda_{\min}a_k.
 $$
 
-解出系数
+这里 $u_k^\top(\delta S)\,n$ 是散布矩阵扰动在“从法向漏到第 $k$ 个切向”上的分量。投影到 $n$ 本身会得到 $\delta\lambda$ 的方程；一阶上 $\delta n$ 没有沿 $n$ 的分量，所以求法向扰动时只需要 $k\neq\min$ 这两条投影。
+
+把含 $a_k$ 的项移到一边：
+
+$$
+a_k\lambda_k-\lambda_{\min}a_k=-u_k^\top(\delta S)\,n,
+$$
+
+即
+
+$$
+a_k(\lambda_k-\lambda_{\min})=-u_k^\top(\delta S)\,n.
+$$
+
+两边同乘 $-1$，分母改成 $\lambda_{\min}-\lambda_k$，解出系数
 
 $$
 a_k=\frac{u_k^\top(\delta S)\,n}{\lambda_{\min}-\lambda_k}.
