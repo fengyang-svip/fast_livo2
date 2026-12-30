@@ -1804,7 +1804,112 @@ $$
 \|x\boxminus x^-\|_{P^{-1}}^2+\|r(x)\|_W^2.
 $$
 
-第一项把状态拉回 IMU 先验，第二项把点面残差压小。第二项按第 6.3 节展开为 $r^\top Wr$。
+第一项把状态拉回 IMU 先验，第二项把点面残差压小。第二项按第 6.3 节展开为 $r^\top Wr$。第一项按同样方式写成二次型，求导后得到先验回拉 $P^{-1}e_j$。
+
+#### 先验偏差如何写成 $e^\top P^{-1}e$
+
+先验代价 $\|x\boxminus x^-\|_{P^{-1}}^2$ 是误差状态在先验协方差下的加权平方长度。记先验偏差
+
+$$
+e=x\boxminus x^-.
+$$
+
+$P$ 对称正定，因此 $P^{-1}$ 也对称。与第 6.3 节把 $\|r\|_W^2$ 写成 $r^\top Wr$ 同一套写法，
+
+$$
+\|e\|_{P^{-1}}^2=e^\top P^{-1}e.
+$$
+
+$W$ 是对角阵，测量项能拆成各点独立的 $w_i r_i^2$。$P$ 在 IMU 传播后通常已有姿态–速度、速度–位置等交叉项，$P^{-1}$ 一般不是对角阵。先验代价因此同时惩罚各分量自己的偏差，以及这些分量一起偏离先验的组合。
+
+实现里用的是当前迭代点相对先验的差。第 $j$ 轮定义
+
+$$
+e_j=x^-\boxminus x_j.
+$$
+
+源码是 `vec = state_propagat - state_`。`operator-` 对姿态计算 $\operatorname{Log}(R_j^\top R^-)$，其余分量做 $x^--x_j$。右乘更新下，$e_j$ 正好是把当前状态送回先验的增量：
+
+$$
+x_j\boxplus e_j=x^-.
+$$
+
+核对姿态：把 $e_j$ 的前三维记为 $\operatorname{Log}(R_j^\top R^-)$，则
+
+$$
+R_j\operatorname{Exp}\bigl(\operatorname{Log}(R_j^\top R^-)\bigr)=R_j(R_j^\top R^-)=R^-.
+$$
+
+位置等加法分量则是 $p_j+(p^--p_j)=p^-$。平方代价对符号不敏感，所以
+
+$$
+\|x_j\boxminus x^-\|_{P^{-1}}^2=\|e_j\|_{P^{-1}}^2.
+$$
+
+当前状态再叠加一个待求增量 $\delta x$，变成 $x_j\boxplus\delta x$。新的先验偏差要重新计算。位置、速度等加法分量满足
+
+$$
+x^--(x_j+\delta x)=e_j-\delta x.
+$$
+
+姿态用右乘 $R_j\operatorname{Exp}(\delta\theta)$。新的姿态偏差是
+
+$$
+\operatorname{Log}\Bigl(\bigl(R_j\operatorname{Exp}(\delta\theta)\bigr)^\top R^-\Bigr)
+=\operatorname{Log}\bigl(\operatorname{Exp}(-\delta\theta)\,R_j^\top R^-\bigr)
+=\operatorname{Log}\bigl(\operatorname{Exp}(-\delta\theta)\,\operatorname{Exp}(e_{j,\theta})\bigr).
+$$
+
+$e_{j,\theta}$ 和 $\delta\theta$ 都小时，两个小旋转的对数一阶上等于旋转向量相减，因此
+
+$$
+\operatorname{Log}\bigl(\operatorname{Exp}(-\delta\theta)\,\operatorname{Exp}(e_{j,\theta})\bigr)
+\approx e_{j,\theta}-\delta\theta.
+$$
+
+合在一起，一阶近似给出
+
+$$
+x^-\boxminus(x_j\boxplus\delta x)\approx e_j-\delta x.
+$$
+
+直观上：已经知道从 $x_j$ 走到先验需要 $e_j$；现在先走了 $\delta x$，剩下的路程就是 $e_j-\delta x$。因此，在 $x_j$ 附近，先验代价线性化成
+
+$$
+\|e_j-\delta x\|_{P^{-1}}^2
+=(e_j-\delta x)^\top P^{-1}(e_j-\delta x).
+$$
+
+#### 先验项如何给出 $P^{-1}e_j$
+
+把上式乘开。$P^{-1}$ 对称，所以 $e_j^\top P^{-1}\delta x=\delta x^\top P^{-1}e_j$，交叉项可以合并：
+
+$$
+\begin{aligned}
+(e_j-\delta x)^\top P^{-1}(e_j-\delta x)
+&=e_j^\top P^{-1}e_j
+-e_j^\top P^{-1}\delta x
+-\delta x^\top P^{-1}e_j
++\delta x^\top P^{-1}\delta x\\
+&=e_j^\top P^{-1}e_j
+-2\,\delta x^\top P^{-1}e_j
++\delta x^\top P^{-1}\delta x.
+\end{aligned}
+$$
+
+对 $\delta x$ 求导。第一项与 $\delta x$ 无关。第二项的导数是 $-2P^{-1}e_j$。第三项的导数是 $2P^{-1}\delta x$。因此先验代价对 $\delta x$ 的梯度是
+
+$$
+-2P^{-1}e_j+2P^{-1}\delta x.
+$$
+
+当前迭代点对应 $\delta x=0$，先验梯度就是 $-2P^{-1}e_j$。沿负梯度走，先验项要求状态朝 $P^{-1}e_j$ 的方向改。这就是 $P^{-1}e_j$ 的来源：它是先验偏差 $e_j$ 经过先验信息矩阵 $P^{-1}$ 加权后，在状态空间里把当前估计拉回 $x^-$ 的方向。
+
+第 6.3 节已经说明，$\tfrac12$ 只改变梯度前面的系数，不改变下降方向。下文与测量项对齐，把先验梯度写成 $-P^{-1}e_j$，把回拉方向写成 $P^{-1}e_j$。
+
+$P^{-1}$ 在这里的作用与测量项里的 $W$ 相同。不确定性大的方向，$P$ 大、$P^{-1}$ 小，同样的偏差产生的回拉弱；IMU 预测很有把握的方向，回拉强。交叉项还会把一个分量上的偏差传到相关分量上。
+
+若暂时不管测量，只压先验，令梯度为零得到 $P^{-1}\delta x=P^{-1}e_j$，即 $\delta x=e_j$。状态会一步走回先验。有测量时，这一步要和点面残差的拉力一起求解。
 
 #### 测量项的梯度
 
@@ -1827,9 +1932,25 @@ $$
 H^\top WH\,\delta x=-H^\top Wr.
 $$
 
-有先验时，测量梯度仍是 $H^\top Wr$ 这一项；先验项另外给出 $P^{-1}e_j$ 一类的回拉。两者合在一起，就是下面的高斯牛顿步。
+有先验时，两项代价加在一起。按 $\tfrac12$ 约定，当前迭代点处的总梯度是测量梯度减去先验回拉：
 
-在 $x_j$ 处线性化后，令
+$$
+H^\top Wr-P^{-1}e_j.
+$$
+
+线性化后，测量梯度变成 $H^\top W(r+H\,\delta x)$，先验梯度变成 $P^{-1}(\delta x-e_j)$。令总梯度为零：
+
+$$
+H^\top W(r+H\,\delta x)+P^{-1}(\delta x-e_j)=0.
+$$
+
+把含 $\delta x$ 的项移到左边，得到带先验的法方程
+
+$$
+(H^\top WH+P^{-1})\,\delta x=-H^\top Wr+P^{-1}e_j.
+$$
+
+左边是测量信息加先验信息，右边是测量下降方向加先验回拉。记
 
 $$
 M=(H^\top WH+P^{-1})^{-1},\qquad
@@ -1838,6 +1959,30 @@ e_j=x^-\boxminus x_j,
 $$
 
 则
+
+$$
+\delta x_j=M(-H^\top Wr+P^{-1}e_j)=-MH^\top Wr+MP^{-1}e_j.
+$$
+
+源码把先验回拉实现为 $(I-G)e_j$。因为 $M^{-1}=H^\top WH+P^{-1}$，所以
+
+$$
+\begin{aligned}
+I-G
+&=I-MH^\top WH
+=M\bigl(M^{-1}-H^\top WH\bigr)\\
+&=M\bigl(H^\top WH+P^{-1}-H^\top WH\bigr)
+=MP^{-1}.
+\end{aligned}
+$$
+
+于是先验回拉进入增量的那一项满足
+
+$$
+MP^{-1}e_j=(I-G)e_j,
+$$
+
+高斯牛顿步写成
 
 $$
 \begin{aligned}
