@@ -1998,6 +1998,240 @@ $$
 
 $e_j$ 的实现是 `vec = state_propagat - state_`。`StatesGroup::operator-` 对旋转使用 $\operatorname{Log}(R_j^\top R^-)$，其余分量直接相减。这与右乘更新 $R\leftarrow R\operatorname{Exp}(\delta\theta)$ 配套。
 
+#### 与卡尔曼滤波公式的对应
+
+上面的高斯牛顿步就是迭代误差状态卡尔曼更新。源码在求解前也标了 `Iterative Kalman Filter Update`。下面把它和教科书里的卡尔曼公式逐项对上。
+
+线性卡尔曼滤波把预测写成先验 $x^-$、$P$，把观测写成 $z=Hx+v$、$v\sim\mathcal N(0,R)$。增益、状态和协方差更新是
+
+$$
+K=PH^\top(HPH^\top+R)^{-1},\qquad
+x^+=x^-+K(z-Hx^-),\qquad
+P^+=(I-KH)P.
+$$
+
+$z-Hx^-$ 叫新息：观测减去当前预测。点面约束的目标是残差为 0，因此可把“观测”看成 $z=0$，把“预测”看成当前残差 $r$。新息就是
+
+$$
+z-h(x)=-r.
+$$
+
+源码把负号放进 `meas_vec(i) = -dis_to_plane_`，后面的 `HTz` 乘上的正是这个新息。
+
+记测量权重 $W=R^{-1}$。点数 $N_{\mathrm{eff}}$ 通常远大于状态维数 19，直接求 $N_{\mathrm{eff}}\times N_{\mathrm{eff}}$ 的 $(HPH^\top+R)^{-1}$ 不划算。信息形式把同一增益改写成
+
+$$
+M=(H^\top WH+P^{-1})^{-1},\qquad
+K=MH^\top W,\qquad
+G=KH=MH^\top WH.
+$$
+
+$M$ 就是后验协方差 $P^+$。先核对增益。信息形式给出的 $MH^\top W$ 作用到 $(HPH^\top+R)$ 上：
+
+$$
+\begin{aligned}
+MH^\top W(HPH^\top+R)
+&=MH^\top WHPH^\top+MH^\top WR\\
+&=MH^\top WHPH^\top+MH^\top\\
+&=M(H^\top WHP+I)H^\top\\
+&=M(H^\top WH+P^{-1})PH^\top\\
+&=PH^\top.
+\end{aligned}
+$$
+
+两边再右乘 $(HPH^\top+R)^{-1}$，得到
+
+$$
+MH^\top W=PH^\top(HPH^\top+R)^{-1}.
+$$
+
+左边是信息形式的增益，右边是教科书里的 $K$。因此
+
+$$
+-MH^\top Wr=K(-r)
+$$
+
+就是卡尔曼增益乘新息。
+
+协方差更新放到下一小节推导。这里先记下代数关系：前面已经得到 $I-G=MP^{-1}$，而 $G=KH$，所以
+
+$$
+(I-KH)P=(I-G)P=MP^{-1}P=M.
+$$
+
+因此后验协方差的三种写法 $M$、$(I-G)P$、$(I-KH)P$ 在数值上相同。第 6.6 节停止时用的是 $(I-G)P$。同一批点面约束只在迭代结束后更新一次协方差，对应一次卡尔曼协方差更新。
+
+第 1 轮 $x_0=x^-$，$e_0=0$，高斯牛顿步退化成
+
+$$
+\delta x_0=-MH^\top Wr=K(-r),\qquad
+x_1=x^-\boxplus K(-r).
+$$
+
+这与 $x^+=x^-+K(z-Hx^-)$ 相同。旋转用 $\boxplus$，是因为姿态存在流形上。
+
+后面各轮在新的 $x_j$ 处重新计算 $H$ 和 $r$，先验仍是原来的 $x^-$。把更新式改写：
+
+$$
+\begin{aligned}
+\delta x_j
+&=-Kr+(I-KH)e_j\\
+&=e_j-KHe_j-Kr\\
+&=e_j+K(-r-He_j).
+\end{aligned}
+$$
+
+$e_j=x^-\boxminus x_j$，因此 $x_j\boxplus e_j=x^-$。再叠加上面的增量，一阶上有
+
+$$
+x_{j+1}
+=x_j\boxplus\bigl(e_j+K(-r-He_j)\bigr)
+\approx x^-\boxplus K(-r-He_j).
+$$
+
+括号里的 $-r-He_j$ 是当前线性化下的新息。线性化点已经离开先验，要把测量模型推回 $x^-$：
+
+$$
+h(x^-)\approx r+H(x^-\boxminus x_j)=r+He_j,
+$$
+
+所以相对先验的新息是 $0-h(x^-)\approx -r-He_j$。迭代卡尔曼做的就是这件事：每轮在新的 $x_j$ 处重算 $H$ 和 $r$，更新仍相对同一个 IMU 先验 $x^-$。
+
+对应关系可以收成下面几条。
+
+- $M=(H^\top WH+P^{-1})^{-1}$ 是后验协方差 $P^+$，源码里的 `K_1` 存的是它。
+- $K=MH^\top W$ 是卡尔曼增益。实现先算 $H^\top W(-r)$，再左乘 $M$，不显式形成 $19\times N_{\mathrm{eff}}$ 的 $K$。
+- $G=KH$。测量修正 $-MH^\top Wr$ 等于 $K(-r)$。
+- $(I-G)e_j$ 把更新从当前迭代点搬回先验 $x^-$。第 1 轮 $e_0=0$，这一项消失，公式退回标准卡尔曼更新。
+- 停止时 $P^+=(I-G)P$ 等于 $(I-KH)P$。推导见下一小节。
+
+#### 为什么后验协方差是 $(I-G)P$
+
+状态更新只改正名义状态。协方差要另外回答：这次测量之后，误差还散得有多开。实现里用的是
+
+$$
+P^+=(I-G)P.
+$$
+
+下面从误差传播推到这一式。为了和标准卡尔曼写法对齐，先用加法状态。旋转在收敛附近是小量，一阶上同样适用。
+
+先验误差记为 $\delta x^-$，协方差是 $P$：
+
+$$
+x=x^-+\delta x^-,\qquad
+\operatorname{Cov}(\delta x^-)=P.
+$$
+
+线性观测是 $z=Hx+v$，测量噪声 $v$ 的协方差是 $R$，并且与先验误差独立。把真值代入观测：
+
+$$
+z=H(x^-+\delta x^-)+v=Hx^-+H\delta x^-+v.
+$$
+
+新息因此同时含有先验误差和测量噪声：
+
+$$
+\nu=z-Hx^-=H\delta x^-+v.
+$$
+
+卡尔曼更新把新息乘增益后加回先验：
+
+$$
+x^+=x^-+K\nu=x^-+K(H\delta x^-+v).
+$$
+
+后验误差是真值减去后验估计：
+
+$$
+\begin{aligned}
+\delta x^+
+&=x-x^+
+=\bigl(x^-+\delta x^-\bigr)-\bigl(x^-+K(H\delta x^-+v)\bigr)\\
+&=\delta x^--KH\delta x^--Kv
+=(I-KH)\delta x^--Kv.
+\end{aligned}
+$$
+
+先验误差经过矩阵 $I-KH$ 传到后验，测量噪声经过 $-K$ 传到后验。$\delta x^-$ 与 $v$ 独立，交叉协方差为零，所以后验协方差是两项各自传播后再相加：
+
+$$
+P^+=(I-KH)P(I-KH)^\top+KRK^\top.
+$$
+
+这叫 Joseph 形式。它对任意增益都成立，并且始终保持对称半正定。$K$ 取最优卡尔曼增益时，它可以收成更短的 $(I-KH)P$。实现使用的是这个化简式。
+
+最优增益是
+
+$$
+K=PH^\top(HPH^\top+R)^{-1}.
+$$
+
+$P$ 和 $R$ 对称，所以
+
+$$
+K^\top=(HPH^\top+R)^{-1}HP.
+$$
+
+于是
+
+$$
+KHP=PH^\top(HPH^\top+R)^{-1}HP=PH^\top K^\top.
+$$
+
+$KHP$ 与 $PH^\top K^\top$ 是同一个对称矩阵。把 Joseph 形式乘开：
+
+$$
+\begin{aligned}
+(I-KH)P(I-KH)^\top+KRK^\top
+&=(P-KHP)(I-H^\top K^\top)+KRK^\top\\
+&=P-PH^\top K^\top-KHP+KHPH^\top K^\top+KRK^\top.
+\end{aligned}
+$$
+
+代入 $PH^\top K^\top=KHP$，中间两项合并成 $-2KHP$：
+
+$$
+P^+=P-2KHP+K(HPH^\top+R)K^\top.
+$$
+
+再看最后一项。由增益定义，
+
+$$
+K(HPH^\top+R)=PH^\top,
+$$
+
+因此
+
+$$
+K(HPH^\top+R)K^\top=PH^\top K^\top=KHP.
+$$
+
+代回去，$-2KHP+KHP=-KHP$，得到
+
+$$
+P^+=P-KHP=(I-KH)P.
+$$
+
+最优增益让 Joseph 形式里多出来的 $KRK^\top$ 与 $(I-KH)P(I-KH)^\top$ 的展开项互相抵消一部分，最后只留下 $(I-KH)P$。若增益不是最优的，就必须保留 Joseph 形式。
+
+本仓库里 $G=KH$，所以
+
+$$
+P^+=(I-KH)P=(I-G)P.
+$$
+
+这就是第 6.6 节和源码使用的公式。它与信息矩阵的关系也一致：前面已经得到 $(I-G)P=M$，而 $M=(H^\top WH+P^{-1})^{-1}$ 正是后验协方差。
+
+状态更新式里 $e_j$ 的系数也是 $I-G$。这两处出现同一个矩阵，是因为后验对先验的灵敏度就是 $I-KH$。先验挪动一个小量 $\delta$，新息跟着变 $H\delta$，后验的变化是
+
+$$
+\delta+K(-H\delta)=(I-KH)\delta=(I-G)\delta.
+$$
+
+均值更新里，$(I-G)$ 表示先验偏差 $e_j$ 经过测量修正后还剩多少。协方差更新里，同一个矩阵表示先验不确定性 $P$ 还剩多少。$e_j$ 是这一轮算出来的确定向量，$P$ 才是误差协方差；公式形状相同，对象不同。
+
+源码在迭代停止后按第 6.6 节执行 `(I_STATE - G) * state_.cov`，对应 $P^+=(I-G)P$。迭代过程中保持 $P$ 不变，同一批观测只收缩一次协方差。
+
 ### 6.5 源码对应与 19 维间接修正
 
 核心更新代码是：
@@ -2082,6 +2316,8 @@ if (flg_EKF_converged || ((rematch_num == 0) && (iterCount == (config_setting_.m
 $$
 P^+=(I-G)P.
 $$
+
+$G=KH$，所以上式就是第 6.4 节的卡尔曼协方差更新 $P^+=(I-KH)P$。Joseph 形式如何在最优增益下收成这一式，见第 6.4 节“为什么后验协方差是 $(I-G)P$”。
 
 对应代码是
 
