@@ -1554,7 +1554,7 @@ $$
 \sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n,
 $$
 
-其中 $\Sigma_W$ 是当前的 `pv.var`。要求 $|r_L|<\texttt{sigma\_num}\cdot\sigma_r$。YAML 未给出 `lio/sigma_num` 时，代码默认值为 3。
+其中 $\Sigma_W$ 是当前的 `pv.var`。要求 $|r_L|<\texttt{sigma\_num}\cdot\sigma_r$。YAML 未给出 `lio/sigma_num` 时，代码默认值为 3。两项各自的含义以及可以直接相加的理由，见本节后面的推导。
 
 多个平面通过检查时，比较
 
@@ -1563,6 +1563,155 @@ $$
 $$
 
 保留得分最高的一个。通过筛选的点面对应进入 `ptpl_list_`，并在点记录中保存法向。存进残差列表的 `dis_to_plane_` 是**有符号**距离，匹配门限里用的是绝对值。
+
+#### 残差方差的两项
+
+$\sigma_r^2$ 的两项衡量的是同一个点面距离 $r_L$ 的方差，区别只在于各自固定一方、只考虑另一方的误差：
+
+- $\sigma_{\mathrm{plane}}^2$ 固定查询点 $q_W$，只考虑平面法向 $n$ 和中心 $c$ 的误差。推导见第 5.4 节。
+- $n^\top\Sigma_W n$ 固定平面，只考虑查询点 $q_W$ 的误差。
+
+对应源码在 `build_single_residual()` 中，先算出平面项，再累加点项：
+
+```cpp
+double sigma_l = J_nq * plane.plane_var_ * J_nq.transpose();
+sigma_l += plane.normal_.transpose() * pv.var * plane.normal_;
+```
+
+计算 $\sigma_{\mathrm{plane}}^2$ 时也用到了 $q_W$。它在 $J_{nc}$ 中只用来确定在哪个位置量距离：同样的法向误差，离平面中心越远影响越大。$q_W$ 自身的误差全部计入第二项。
+
+#### 点误差在法向上的投影
+
+固定平面，只让查询点偏移 $\delta q_W$。由 $r_L=n^\top q_W+d$，残差的变化就是这个偏移在法向上的分量：
+
+$$
+\delta r_L=n^\top\delta q_W.
+$$
+
+$\Sigma_W=\operatorname{Cov}(\delta q_W)$ 是 $3\times3$ 协方差。设误差零均值，对上式求方差：
+
+$$
+\operatorname{Var}(\delta r_L)
+=\mathbb{E}\bigl[n^\top\delta q_W\,\delta q_W^\top n\bigr]
+=n^\top\Sigma_W n.
+$$
+
+结果是一个标量，表示点的位置误差沿法向 $n$ 的方差。可以把 $\Sigma_W$ 看成包住查询点的误差椭球，$n^\top\Sigma_W n$ 衡量椭球在法向上的厚度。点沿平面切向的误差不改变点面距离，因此不进入这一项。
+
+例如平面是水平地面，$n=(0,0,1)^\top$，并设
+
+$$
+\Sigma_W=\operatorname{diag}(0.04,\ 0.04,\ 0.0009).
+$$
+
+此时 $n^\top\Sigma_W n=0.0009\,\mathrm{m}^2$，对应标准差 $3\,\mathrm{cm}$。水平两个方向各有 $20\,\mathrm{cm}$ 的标准差，但不影响结果。同一个点若去匹配法向为 $(1,0,0)^\top$ 的墙面，这一项就变成 $0.04\,\mathrm{m}^2$。
+
+#### $\Sigma_W$ 的组成与作用
+
+`StateEstimation()` 在每轮迭代匹配前重算 `pv.var`：
+
+```cpp
+cov = state_.rot_end * cov * state_.rot_end.transpose()
+    + (-point_crossmat) * rot_var * (-point_crossmat.transpose()) + t_var;
+pv.var = cov;
+```
+
+两个负号相乘后抵消，写成公式是
+
+$$
+\Sigma_W
+=R\,\Sigma_L R^\top
++[q_I]_\times\Sigma_R[q_I]_\times^\top
++\Sigma_p.
+$$
+
+三项与第 5.4 节地图点协方差 $\Sigma_j$ 的来源相同：
+
+- $R\,\Sigma_L R^\top$：雷达测量噪声，由测距误差和角度误差构成，再转到世界系。
+- $[q_I]_\times\Sigma_R[q_I]_\times^\top$：姿态不确定性。姿态稍有偏差，点就绕 IMU 原点摆动，点越远摆动越大。
+- $\Sigma_p$：位置不确定性，原样传给查询点。
+
+后两项取自滤波器协方差 $P$ 的姿态块和位置块。这一项越大，门限 $\texttt{sigma\_num}\cdot\sigma_r$ 越宽，离平面稍远的点也能通过检查。位姿估计越不准，或者远处点的杠杆臂越长，通常都会使门限变宽。
+
+进入滤波求解后，权重里改用 $n^\top\Sigma_m n$，$\Sigma_m$ 只保留雷达测量噪声。位姿不确定性已经由先验协方差 $P$ 体现，再写进权重会重复计算，详见第 6.2 节。
+
+实现中有两处简化，第 5.4 节已有说明：
+
+- 测量项少乘了外参旋转 $R_{IL}$。Avia 配置中 $R_{IL}=I$，没有影响。
+- 姿态项少了两侧的 $R$，完整写法是 $R[q_I]_\times\Sigma_R[q_I]_\times^\top R^\top$。IMU 系相对世界系转过较大角度时，这部分误差椭球的朝向会有偏差。
+
+#### 为什么可以分开计算再相加
+
+把两项分开计算再相加，依赖两个近似：一阶展开把残差误差拆成两部分之和，再假设这两部分互不相关。
+
+##### 一阶展开拆开误差
+
+从 $r_L=n^\top(q_W-c)$ 出发，让法向、中心和查询点同时带上误差：
+
+$$
+r_L+\delta r_L=(n+\delta n)^\top\bigl(q_W+\delta q_W-c-\delta c\bigr).
+$$
+
+全部展开并减去名义值 $r_L$，得到精确的变化量
+
+$$
+\delta r_L
+=\underbrace{(q_W-c)^\top\delta n-n^\top\delta c}_{\varepsilon_{\mathrm{plane}}}
++\underbrace{n^\top\delta q_W}_{\varepsilon_{\mathrm{point}}}
++\underbrace{\delta n^\top(\delta q_W-\delta c)}_{\varepsilon_2}.
+$$
+
+$\varepsilon_{\mathrm{plane}}$ 只含平面误差，$\varepsilon_{\mathrm{point}}$ 只含点误差。把两类误差耦合在一起的只有二阶项 $\varepsilon_2$，它是两个小误差的乘积。例如法向偏 $0.01\,\mathrm{rad}$、点偏 $2\,\mathrm{cm}$ 时，乘积最多为 $0.2\,\mathrm{mm}$，通常可以忽略。
+
+丢掉二阶项后，
+
+$$
+\delta r_L\approx\varepsilon_{\mathrm{plane}}+\varepsilon_{\mathrm{point}}
+=J_{nc}\,\delta\pi+n^\top\delta q_W.
+$$
+
+此时单独固定一方求出的 $\varepsilon_{\mathrm{plane}}$ 或 $\varepsilon_{\mathrm{point}}$，与一起展开的结果相同。
+
+##### 互不相关时方差相加
+
+两项之和的完整方差是
+
+$$
+\operatorname{Var}(\varepsilon_{\mathrm{plane}}+\varepsilon_{\mathrm{point}})
+=\operatorname{Var}(\varepsilon_{\mathrm{plane}})
++\operatorname{Var}(\varepsilon_{\mathrm{point}})
++2\operatorname{Cov}(\varepsilon_{\mathrm{plane}},\varepsilon_{\mathrm{point}}).
+$$
+
+假设平面误差与点误差互不相关，交叉项为零，就得到
+
+$$
+\sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n.
+$$
+
+写成联合形式也一样。记平面参数与查询点之间的交叉协方差为 $\Sigma_{\pi q}=\operatorname{Cov}(\delta\pi,\delta q_W)$：
+
+$$
+\begin{aligned}
+\sigma_r^2
+&=\begin{bmatrix}J_{nc} & n^\top\end{bmatrix}
+\begin{bmatrix}\Sigma_{\mathrm{plane}} & \Sigma_{\pi q}\\ \Sigma_{\pi q}^\top & \Sigma_W\end{bmatrix}
+\begin{bmatrix}J_{nc}^\top\\ n\end{bmatrix}\\
+&=J_{nc}\Sigma_{\mathrm{plane}}J_{nc}^\top
++n^\top\Sigma_W n
++2J_{nc}\Sigma_{\pi q}\,n.
+\end{aligned}
+$$
+
+令 $\Sigma_{\pi q}=0$，剩下的正是实现中相加的两项。
+
+##### 互不相关假设的局限
+
+只看雷达测量噪声时，这个假设比较合理。平面由之前各帧的点拟合，查询点来自新的一帧，两次测量的随机噪声基本独立。
+
+计入位姿误差后，两者就有了关联。当前位姿靠匹配这张地图估计，地图又由过去的位姿建立，平面和查询点往往会一起偏移。例如两者同时沿法向移动 $1\,\mathrm{cm}$，真实的点面距离不变，此时 $\varepsilon_{\mathrm{plane}}$ 与 $\varepsilon_{\mathrm{point}}$ 大小相等、符号相反，交叉项为负；直接相加会把这份共同误差算两次，高估残差方差。首帧是最极端的情况，因为地图就由当前帧自己建立。
+
+工程上仍这样处理，是因为精确维护每个平面与当前位姿之间的交叉协方差，计算和存储开销都很大。忽略交叉项后，每个平面只需保存 $6\times6$ 的 `plane_var_`，每个查询点算一个 $3\times3$ 的 `pv.var`，匹配时再组合。对匹配门限而言，这种近似通常够用。
 
 ### 5.6 点面残差对位姿的雅可比
 
@@ -1655,7 +1804,7 @@ cov = state_.rot_end * cov * state_.rot_end.transpose()
 pv.var = cov;
 ```
 
-这里的 `pv.var` 就是 $\Sigma_W$，包含三项：雷达测量噪声转到世界系、姿态不确定性经杠杆臂 $[q_I]_\times$ 放大、以及位置不确定性。第 5.5 节的匹配门限使用
+这里的 `pv.var` 就是 $\Sigma_W$，包含三项：雷达测量噪声转到世界系、姿态不确定性经杠杆臂 $[q_I]_\times$ 放大、以及位置不确定性。三项的含义和 $n^\top\Sigma_W n$ 的推导见第 5.5 节。该节的匹配门限使用
 
 $$
 \sigma_r^2=\sigma_{\mathrm{plane}}^2+n^\top\Sigma_W n,\qquad
